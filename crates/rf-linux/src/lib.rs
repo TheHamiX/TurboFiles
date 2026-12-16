@@ -9,6 +9,7 @@
 mod ops;
 pub mod collate;
 mod devices;
+pub(crate) mod fastio;
 mod inotify;
 pub mod lockers;
 pub mod platform;
@@ -28,13 +29,23 @@ pub(crate) fn on_path(program: &str) -> bool {
 }
 
 pub fn has_subfolder(dir: &std::path::Path) -> Option<bool> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            return Some(true);
+    use std::os::fd::AsRawFd;
+    let fd = fastio::open_dir_fd(dir).ok()?;
+    let mut found = false;
+    let _ = fastio::for_each_dirent_fd(fd.as_raw_fd(), &mut |name, d_type| {
+        let is_dir = match d_type {
+            libc::DT_DIR => true,
+            libc::DT_UNKNOWN => fastio::statx_at(fd.as_raw_fd(), name, false, libc::STATX_TYPE)
+                .is_ok_and(|s| (s.stx_mode as libc::mode_t & libc::S_IFMT) == libc::S_IFDIR),
+            _ => false,
+        };
+        if is_dir {
+            found = true;
+            return false;
         }
-    }
-    Some(false)
+        true
+    });
+    Some(found)
 }
 
 pub fn explorer_age_ms() -> Option<u64> {

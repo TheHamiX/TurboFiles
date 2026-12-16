@@ -1645,37 +1645,141 @@ pub mod foldersize {
     /// sub-folder is skipped silently. `stop` is asked before every entry, `progress` gets the
     /// running totals once a folder has been listed.
     fn walk(root: &Path, stop: &dyn Fn() -> bool, progress: &mut dyn FnMut(&FolderSize)) -> FolderSize {
-        use std::os::unix::fs::MetadataExt as _;
-        let (mut bytes, mut files, mut dirs) = (0u64, 0u64, 0u64);
-        let (mut allocated, mut any_alloc) = (0u64, false);
-        let mut todo = vec![root.to_path_buf()];
-        while let Some(dir) = todo.pop() {
-            if stop() {
-                break;
+        use std::ffi::OsStr;
+        use std::os::fd::{AsRawFd, OwnedFd};
+
+        struct TotalsAtomic {
+            bytes: AtomicU64,
+            files: AtomicU64,
+            dirs: AtomicU64,
+            allocated: AtomicU64,
+            any_alloc: AtomicBool,
+            stop: AtomicBool,
+        }
+        impl TotalsAtomic {
+            fn snapshot(&self) -> FolderSize {
+                FolderSize {
+                    bytes: self.bytes.load(Ordering::Relaxed),
+                    files: self.files.load(Ordering::Relaxed),
+                    dirs: self.dirs.load(Ordering::Relaxed),
+                    allocated: self.any_alloc.load(Ordering::Relaxed).then(|| self.allocated.load(Ordering::Relaxed)),
+                }
             }
-            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-            for entry in entries.flatten() {
-                if stop() {
+        }
+
+        fn visit_dir<'a>(fd: OwnedFd, path: PathBuf, tot: &'a TotalsAtomic, scope: &rayon::Scope<'a>) {
+            if tot.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let raw_fd = fd.as_raw_fd();
+            let mut local_bytes = 0u64;
+            let mut local_files = 0u64;
+            let mut local_dirs = 0u64;
+            let mut local_alloc = 0u64;
+            let mut local_any_alloc = false;
+            let mut subdirs: Vec<PathBuf> = Vec::new();
+
+            let _ = crate::fastio::for_each_dirent_fd(raw_fd, &mut |c_name, d_type| {
+                if tot.stop.load(Ordering::Relaxed) {
+                    return false;
+                }
+                match d_type {
+                    libc::DT_LNK => {}
+                    libc::DT_DIR => {
+                        local_dirs += 1;
+                        subdirs.push(path.join(OsStr::from_bytes(c_name.to_bytes())));
+                    }
+                    libc::DT_REG => {
+                        if let Ok(stx) = crate::fastio::statx_at(raw_fd, c_name, false, crate::fastio::STATX_SIZE_MASK) {
+                            local_bytes = local_bytes.saturating_add(stx.stx_size);
+                            local_files += 1;
+                            local_alloc = local_alloc.saturating_add(stx.stx_blocks.saturating_mul(512));
+                            local_any_alloc = true;
+                        }
+                    }
+                    _ => {
+                        if let Ok(stx) = crate::fastio::statx_at(raw_fd, c_name, false, crate::fastio::STATX_SIZE_MASK) {
+                            let fmt = stx.stx_mode as libc::mode_t & libc::S_IFMT;
+                            if fmt == libc::S_IFDIR {
+                                local_dirs += 1;
+                                subdirs.push(path.join(OsStr::from_bytes(c_name.to_bytes())));
+                            } else if fmt == libc::S_IFREG {
+                                local_bytes = local_bytes.saturating_add(stx.stx_size);
+                                local_files += 1;
+                                local_alloc = local_alloc.saturating_add(stx.stx_blocks.saturating_mul(512));
+                                local_any_alloc = true;
+                            }
+                        }
+                    }
+                }
+                true
+            });
+            drop(fd);
+
+            if local_bytes != 0 { tot.bytes.fetch_add(local_bytes, Ordering::Relaxed); }
+            if local_files != 0 { tot.files.fetch_add(local_files, Ordering::Relaxed); }
+            if local_dirs != 0 { tot.dirs.fetch_add(local_dirs, Ordering::Relaxed); }
+            if local_any_alloc {
+                tot.allocated.fetch_add(local_alloc, Ordering::Relaxed);
+                tot.any_alloc.store(true, Ordering::Relaxed);
+            }
+
+            if tot.stop.load(Ordering::Relaxed) || subdirs.is_empty() {
+                return;
+            }
+            for sub in subdirs {
+                if tot.stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let Ok(kind) = entry.file_type() else { continue };
-                if kind.is_symlink() {
-                    continue;
+                scope.spawn(move |s| {
+                    if tot.stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Ok(sub_fd) = crate::fastio::open_dir_nofollow_path(&sub) {
+                        visit_dir(sub_fd, sub, tot, s);
+                    }
+                });
+            }
+        }
+
+        if stop() {
+            return FolderSize::default();
+        }
+        let Ok(root_fd) = crate::fastio::open_dir_fd(root) else {
+            return FolderSize::default();
+        };
+        let tot = TotalsAtomic {
+            bytes: AtomicU64::new(0),
+            files: AtomicU64::new(0),
+            dirs: AtomicU64::new(0),
+            allocated: AtomicU64::new(0),
+            any_alloc: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+        };
+        let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
+        std::thread::scope(|s| {
+            let root_buf = root.to_path_buf();
+            s.spawn(|| {
+                rayon::scope(|rs| {
+                    visit_dir(root_fd, root_buf, &tot, rs);
+                });
+                let _ = done_tx.send(());
+            });
+            loop {
+                if stop() {
+                    tot.stop.store(true, Ordering::Relaxed);
                 }
-                if kind.is_dir() {
-                    dirs += 1;
-                    todo.push(entry.path());
-                } else if kind.is_file() {
-                    let Ok(md) = entry.metadata() else { continue };
-                    bytes = bytes.saturating_add(md.len());
-                    files += 1;
-                    allocated = allocated.saturating_add(md.blocks().saturating_mul(512));
-                    any_alloc = true;
+                match done_rx.recv_timeout(Duration::from_millis(25)) {
+                    Ok(()) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                        progress(&tot.snapshot());
+                    }
                 }
             }
-            progress(&FolderSize { bytes, files, dirs, allocated: any_alloc.then_some(allocated) });
-        }
-        FolderSize { bytes, files, dirs, allocated: any_alloc.then_some(allocated) }
+        });
+        let final_size = tot.snapshot();
+        progress(&final_size);
+        final_size
     }
 
     #[derive(Default)]
@@ -2551,9 +2655,10 @@ pub mod known {
 }
 
 pub mod listing {
+    use std::os::fd::AsRawFd;
     use std::path::Path;
-    use std::time::UNIX_EPOCH;
-    use rf_core::{Entry, EntryKind};
+    use rayon::prelude::*;
+    use rf_core::Entry;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum ListError {
@@ -2587,37 +2692,13 @@ pub mod listing {
         match e.kind() {
             std::io::ErrorKind::NotFound => ListError::NotFound,
             std::io::ErrorKind::PermissionDenied => ListError::AccessDenied,
+            std::io::ErrorKind::InvalidInput => ListError::InvalidName,
             _ => ListError::Os(e.raw_os_error().unwrap_or(0) as u32),
         }
     }
 
-    fn entry_from(name: &str, meta: &std::fs::Metadata, link: bool) -> Entry {
-        let is_dir = meta.is_dir();
-        let kind = if is_dir { EntryKind::Dir } else { EntryKind::File };
-        let to_ms = |t: std::io::Result<std::time::SystemTime>| -> i64 {
-            t.ok()
-                .and_then(|s| s.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_millis() as i64)
-        };
-        let mut attrs = 0u32;
-        if is_dir { attrs |= rf_core::entry::attrs::DIRECTORY; }
-        if name.starts_with('.') { attrs |= rf_core::entry::attrs::HIDDEN; }
-        if meta.permissions().readonly() { attrs |= rf_core::entry::attrs::READONLY; }
-        if link { attrs |= rf_core::entry::attrs::REPARSE_POINT; }
-        let mut e = Entry::new(
-            name,
-            kind,
-            if is_dir { 0 } else { meta.len() },
-            to_ms(meta.modified()),
-            to_ms(meta.created()),
-            attrs,
-        );
-        e.link = link;
-        e
-    }
-
-    /// Minimal `read_dir` scaffolding so opening a folder works; full POSIX
-    /// listing with tests lands in the next PR.
+    /// Reads `dir` via `getdents64` + `statx` (parallelized across worker threads for large folders)
+    /// and emits batches via `on_batch`.
     pub fn list_dir(
         dir: &Path,
         batch_size: usize,
@@ -2636,37 +2717,92 @@ pub mod listing {
                 }
             }
         }
-        let rd = std::fs::read_dir(dir).map_err(map_err)?;
-        let cap = batch_size.max(1).min(4096);
-        let mut batch = Vec::with_capacity(cap);
+        let dir_fd = crate::fastio::open_dir_fd(dir).map_err(map_err)?;
+        let fd = dir_fd.as_raw_fd();
+        let raw = crate::fastio::read_dir_entries(fd, cancel)
+            .map_err(map_err)?
+            .ok_or(ListError::Cancelled)?;
+
+        let cap = batch_size.clamp(1, 4096);
         let mut total = 0usize;
-        for item in rd {
-            if cancel() {
-                return Err(ListError::Cancelled);
+        if raw.len() <= 256 {
+            for chunk in raw.chunks(cap) {
+                if cancel() {
+                    return Err(ListError::Cancelled);
+                }
+                let mut batch = Vec::with_capacity(chunk.len());
+                for (c_name, d_type) in chunk {
+                    if let Ok(entry) = crate::fastio::statx_entry_at(fd, c_name, *d_type) {
+                        batch.push(entry);
+                    }
+                }
+                total += batch.len();
+                if !batch.is_empty() {
+                    on_batch(batch);
+                }
             }
-            let Ok(de) = item else { continue };
-            let name = de.file_name().to_string_lossy().into_owned();
-            let link = de.file_type().map_or(false, |ft| ft.is_symlink());
-            let Ok(meta) = de.metadata().or_else(|_| std::fs::symlink_metadata(de.path())) else { continue };
-            batch.push(entry_from(&name, &meta, link));
-            total += 1;
-            if batch.len() >= cap {
-                on_batch(std::mem::replace(&mut batch, Vec::with_capacity(cap)));
+        } else {
+            for chunk in raw.chunks(cap) {
+                if cancel() {
+                    return Err(ListError::Cancelled);
+                }
+                let batch: Vec<Entry> = chunk
+                    .par_iter()
+                    .filter_map(|(c_name, d_type)| crate::fastio::statx_entry_at(fd, c_name, *d_type).ok())
+                    .collect();
+                total += batch.len();
+                if !batch.is_empty() {
+                    on_batch(batch);
+                }
             }
-        }
-        if !batch.is_empty() {
-            on_batch(batch);
         }
         Ok(total)
     }
 
     pub fn stat_entry(dir: &Path, name: &str) -> Result<Option<Entry>, ListError> {
-        let path = dir.join(name);
-        let link = std::fs::symlink_metadata(&path).map_or(false, |m| m.file_type().is_symlink());
-        match std::fs::metadata(&path).or_else(|_| std::fs::symlink_metadata(&path)) {
-            Ok(meta) => Ok(Some(entry_from(name, &meta, link))),
+        let dir_fd = crate::fastio::open_dir_fd(dir).map_err(map_err)?;
+        let c_name = std::ffi::CString::new(name.as_bytes()).map_err(|_| ListError::InvalidName)?;
+        match crate::fastio::statx_entry_at(dir_fd.as_raw_fd(), &c_name, libc::DT_UNKNOWN) {
+            Ok(entry) => Ok(Some(entry)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(map_err(e)),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::path::PathBuf;
+
+        fn scratch(name: &str) -> PathBuf {
+            let d = std::env::temp_dir().join(format!("rf-linux-listing-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        }
+
+        #[test]
+        fn list_dir_batches_both_small_and_parallel_sizes() {
+            let d = scratch("batches");
+            for i in 0..320 {
+                std::fs::write(d.join(format!("f_{i:03}.txt")), b"hi").unwrap();
+            }
+            let mut got = Vec::new();
+            let total = list_dir(&d, 64, &|| false, &mut |b| got.extend(b)).unwrap();
+            assert_eq!(total, 320);
+            assert_eq!(got.len(), 320);
+            assert_eq!(stat_entry(&d, "f_007.txt").unwrap().unwrap().size, 2);
+            assert!(stat_entry(&d, "missing.txt").unwrap().is_none());
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn list_dir_honors_cancel() {
+            let d = scratch("cancel");
+            std::fs::write(d.join("a.txt"), b"x").unwrap();
+            let err = list_dir(&d, 64, &|| true, &mut |_| {}).unwrap_err();
+            assert_eq!(err, ListError::Cancelled);
+            let _ = std::fs::remove_dir_all(&d);
         }
     }
 }
