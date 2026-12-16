@@ -6,7 +6,8 @@
 Tabs, dual panes, archives as folders, Quick Look-style previews, and a kernel-accelerated Linux I/O engine that never freezes the UI.
 
 <p>
-  <a href="https://github.com/TheHamiX/rustyfiles"><img alt="Linux Wayland / GPUI" src="https://img.shields.io/badge/Linux-Wayland_%2F_GPUI-ff6a1a?style=for-the-badge&logo=linux&logoColor=white"></a>
+  <a href="https://github.com/TheHamiX/rustyfiles/releases/latest"><img alt="Download AppImage (x86_64)" src="https://img.shields.io/badge/Download_AppImage-x86__64-ff6a1a?style=for-the-badge&logo=linux&logoColor=white"></a>
+  <a href="https://github.com/TheHamiX/rustyfiles"><img alt="Linux Wayland / GPUI" src="https://img.shields.io/badge/Wayland_%2F_GPUI-Native-232326?style=for-the-badge&logo=wayland&logoColor=white"></a>
   <img alt="Rust 2024" src="https://img.shields.io/badge/Rust-100%25_Native-232326?style=for-the-badge&logo=rust&logoColor=white">
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-3d3d44?style=for-the-badge"></a>
   <a href="https://github.com/gelenmedya/rustyfiles"><img alt="Upstream" src="https://img.shields.io/badge/Upstream-gelenmedya%2Frustyfiles-232326?style=for-the-badge&logo=github&logoColor=white"></a>
@@ -87,9 +88,22 @@ flowchart LR
 
 ---
 
-## Build & Run on Linux
+## Install or Build on Linux
 
-### 1. System Dependencies
+### Option A: Prebuilt AppImage (`x86_64`)
+
+Download the latest single-file AppImage from [GitHub Releases](https://github.com/TheHamiX/rustyfiles/releases/latest) (direct download: [`rustyfiles-1.3.0-linux-turbo.1-x86_64.AppImage`](https://github.com/TheHamiX/rustyfiles/releases/download/v1.3.0-linux-turbo.1/rustyfiles-1.3.0-linux-turbo.1-x86_64.AppImage)):
+
+```bash
+curl -fL -o ~/Applications/rustyfiles.AppImage \
+  https://github.com/TheHamiX/rustyfiles/releases/download/v1.3.0-linux-turbo.1/rustyfiles-1.3.0-linux-turbo.1-x86_64.AppImage
+chmod +x ~/Applications/rustyfiles.AppImage
+~/Applications/rustyfiles.AppImage ~
+```
+
+### Option B: Build & Install from Source (including local AppImage)
+
+#### 1. System Dependencies
 
 **Fedora Workstation (42–45+):**
 
@@ -116,7 +130,7 @@ sudo dnf install -y \
 
 </details>
 
-### 2. Clone & Build
+#### 2. Clone & Build
 
 Requires a recent stable Rust toolchain (`rustup`).
 
@@ -129,9 +143,12 @@ cargo build --profile fast -p rf-app --bin rustyfiles
 
 # Full release build
 cargo build --release -p rf-app --bin rustyfiles
+
+# Build a standalone x86_64 AppImage and install it to ~/Applications, ~/.local/bin, and app menu
+./scripts/build-appimage.sh --install
 ```
 
-### 3. Run Safely
+#### 3. Run Safely
 
 Launch with an isolated config directory when testing so your main settings stay clean:
 
@@ -145,7 +162,7 @@ Or run the release binary directly:
 ./target/release/rustyfiles ~
 ```
 
-### 4. Run Tests & Benchmarks
+#### 4. Run Tests & Benchmarks
 
 ```bash
 # Core, Archive, and Linux backend unit tests (721 tests pass on Linux)
