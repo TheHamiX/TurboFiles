@@ -29,6 +29,20 @@ pub(crate) fn on_path(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
 }
 
+/// Starts `cmd` detached from stdio and reaps it on a background thread so finished children leave no zombies.
+pub(crate) fn spawn_detached(mut cmd: std::process::Command, label: &str) -> anyhow::Result<()> {
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("{label}: {e}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 pub fn has_subfolder(dir: &std::path::Path) -> Option<bool> {
     use std::os::fd::AsRawFd;
     let fd = fastio::open_dir_fd(dir).ok()?;

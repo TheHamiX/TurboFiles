@@ -2067,8 +2067,22 @@ pub mod openwith {
         Some(format!(".{ext}"))
     }
     pub fn handlers(_ext: &str) -> Vec<App> { Vec::new() }
-    pub fn invoke(_ext: &str, _name: &str, _items: &[PathBuf]) -> anyhow::Result<()> {
-        anyhow::bail!("open with is not implemented on Linux yet")
+    pub fn invoke(_ext: &str, name: &str, items: &[PathBuf]) -> anyhow::Result<()> {
+        if let Ok(apps) = crate::apps::list()
+            && let Some(app) = apps.into_iter().find(|a| a.name == name || a.id == name)
+        {
+            if items.is_empty() {
+                return crate::apps::launch(&app);
+            }
+            for item in items {
+                crate::openrules::open_in(&app.id, item)?;
+            }
+            return Ok(());
+        }
+        for item in items {
+            crate::openrules::open_in(name, item)?;
+        }
+        Ok(())
     }
 }
 

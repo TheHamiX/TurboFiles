@@ -550,7 +550,11 @@ pub mod apps {
 
 
 pub mod clipboard {
+    use std::io::Write;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Instant, UNIX_EPOCH};
     use crate::fileops::Transfer;
 
     pub enum Content {
@@ -559,14 +563,274 @@ pub mod clipboard {
         Text(String),
     }
 
-    pub fn clear(_owner: isize) -> anyhow::Result<()> { Ok(()) }
-    pub fn sequence() -> u32 { 0 }
-    pub fn set_files(_owner: isize, _paths: &[PathBuf], _kind: Transfer) -> anyhow::Result<()> { Ok(()) }
-    pub fn has_files() -> bool { false }
-    pub fn can_paste() -> bool { false }
-    pub fn get_files(_owner: isize) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>> { Ok(None) }
-    pub fn get_content(_owner: isize) -> anyhow::Result<Option<Content>> { Ok(None) }
-    pub fn set_image(_owner: isize, _w: u32, _h: u32, _rgba: &[u8], _png: &[u8]) -> anyhow::Result<()> { Ok(()) }
+    #[derive(Clone, Default)]
+    struct ClipState {
+        files: Option<(Vec<PathBuf>, Transfer)>,
+        content: Option<CachedContent>,
+    }
+
+    #[derive(Clone)]
+    enum CachedContent {
+        Png(Vec<u8>),
+        Text(String),
+    }
+
+    static SEQ: AtomicU32 = AtomicU32::new(1);
+    static EXT_CAN_PASTE: AtomicBool = AtomicBool::new(false);
+    static EXT_HAS_FILES: AtomicBool = AtomicBool::new(false);
+    static EXT_LAST_PROBE_MS: AtomicU64 = AtomicU64::new(0);
+    static EXT_PROBING: AtomicBool = AtomicBool::new(false);
+
+    fn state() -> &'static Mutex<ClipState> {
+        static STATE: OnceLock<Mutex<ClipState>> = OnceLock::new();
+        STATE.get_or_init(|| Mutex::new(ClipState::default()))
+    }
+
+    fn has_wl_copy() -> bool {
+        static HAS: OnceLock<bool> = OnceLock::new();
+        *HAS.get_or_init(|| std::env::var_os("WAYLAND_DISPLAY").is_some() && crate::on_path("wl-copy"))
+    }
+
+    fn has_wl_paste() -> bool {
+        static HAS: OnceLock<bool> = OnceLock::new();
+        *HAS.get_or_init(|| std::env::var_os("WAYLAND_DISPLAY").is_some() && crate::on_path("wl-paste"))
+    }
+
+    /// Formats `paths` + `kind` in `x-special/gnome-copied-files` format (`copy\nfile:///...` or `cut\nfile:///...`).
+    pub fn encode_gnome_files(paths: &[PathBuf], kind: Transfer) -> String {
+        let mut out = String::from(match kind {
+            Transfer::Copy => "copy",
+            Transfer::Move => "cut",
+        });
+        for p in paths {
+            out.push('\n');
+            out.push_str("file://");
+            out.push_str(&rf_core::freedesktop_trash::escape_path(p));
+        }
+        out
+    }
+
+    pub fn parse_uri_list(text: &str) -> Vec<PathBuf> {
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .filter_map(|l| {
+                let raw = l.strip_prefix("file://")?;
+                let p = rf_core::freedesktop_trash::unescape_path(raw);
+                (!p.as_os_str().is_empty()).then_some(p)
+            })
+            .collect()
+    }
+
+    pub fn parse_gnome_files(text: &str) -> Option<(Vec<PathBuf>, Transfer)> {
+        let mut lines = text.lines();
+        let kind = match lines.next()?.trim() {
+            "copy" => Transfer::Copy,
+            "cut" => Transfer::Move,
+            _ => return None,
+        };
+        let rest: String = lines.collect::<Vec<_>>().join("\n");
+        let paths = parse_uri_list(&rest);
+        (!paths.is_empty()).then_some((paths, kind))
+    }
+
+    fn spawn_wl_copy(mime: &'static str, data: Vec<u8>) {
+        if !has_wl_copy() {
+            return;
+        }
+        std::thread::spawn(move || {
+            let Ok(mut child) = std::process::Command::new("wl-copy")
+                .args(["--type", mime])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            else {
+                return;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(&data);
+            }
+            let _ = child.wait();
+        });
+    }
+
+    fn wl_paste_type(mime: &str) -> Option<Vec<u8>> {
+        if !has_wl_paste() {
+            return None;
+        }
+        let out = std::process::Command::new("wl-paste")
+            .args(["--no-newline", "--type", mime])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
+    }
+
+    fn wl_list_types() -> Vec<String> {
+        if !has_wl_paste() {
+            return Vec::new();
+        }
+        let Ok(out) = std::process::Command::new("wl-paste")
+            .arg("--list-types")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect()
+    }
+
+    fn maybe_refresh_external_probe() {
+        if !has_wl_paste() {
+            return;
+        }
+        static T0: OnceLock<Instant> = OnceLock::new();
+        let now_ms = T0.get_or_init(Instant::now).elapsed().as_millis() as u64;
+        let last = EXT_LAST_PROBE_MS.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last) < 1500 {
+            return;
+        }
+        if EXT_PROBING.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            return;
+        }
+        EXT_LAST_PROBE_MS.store(now_ms, Ordering::Relaxed);
+        std::thread::spawn(|| {
+            let types = wl_list_types();
+            let has_files = types.iter().any(|t| t == "x-special/gnome-copied-files" || t == "text/uri-list");
+            let has_any = has_files
+                || types.iter().any(|t| t == "image/png" || t == "text/plain;charset=utf-8" || t == "text/plain");
+            EXT_HAS_FILES.store(has_files, Ordering::Relaxed);
+            EXT_CAN_PASTE.store(has_any, Ordering::Relaxed);
+            EXT_PROBING.store(false, Ordering::Release);
+        });
+    }
+
+    pub fn clear(_owner: isize) -> anyhow::Result<()> {
+        if let Ok(mut g) = state().lock() {
+            g.files = None;
+            g.content = None;
+        }
+        EXT_CAN_PASTE.store(false, Ordering::Relaxed);
+        EXT_HAS_FILES.store(false, Ordering::Relaxed);
+        SEQ.fetch_add(1, Ordering::Relaxed);
+        if has_wl_copy() {
+            let mut cmd = std::process::Command::new("wl-copy");
+            cmd.arg("--clear");
+            let _ = crate::spawn_detached(cmd, "wl-copy --clear");
+        }
+        Ok(())
+    }
+
+    pub fn sequence() -> u32 {
+        let wall = UNIX_EPOCH.elapsed().map_or(0, |d| (d.as_secs() & 0xffff) as u32);
+        SEQ.load(Ordering::Relaxed).wrapping_add(wall & 0)
+    }
+
+    pub fn set_files(_owner: isize, paths: &[PathBuf], kind: Transfer) -> anyhow::Result<()> {
+        if let Ok(mut g) = state().lock() {
+            g.files = Some((paths.to_vec(), kind));
+        }
+        EXT_HAS_FILES.store(!paths.is_empty(), Ordering::Relaxed);
+        EXT_CAN_PASTE.store(!paths.is_empty(), Ordering::Relaxed);
+        SEQ.fetch_add(1, Ordering::Relaxed);
+        if !paths.is_empty() {
+            let payload = encode_gnome_files(paths, kind).into_bytes();
+            spawn_wl_copy("x-special/gnome-copied-files", payload);
+        }
+        Ok(())
+    }
+
+    pub fn has_files() -> bool {
+        if let Ok(g) = state().lock()
+            && g.files.as_ref().is_some_and(|(p, _)| !p.is_empty())
+        {
+            return true;
+        }
+        maybe_refresh_external_probe();
+        EXT_HAS_FILES.load(Ordering::Relaxed)
+    }
+
+    pub fn can_paste() -> bool {
+        if let Ok(g) = state().lock()
+            && (g.files.as_ref().is_some_and(|(p, _)| !p.is_empty()) || g.content.is_some())
+        {
+            return true;
+        }
+        maybe_refresh_external_probe();
+        EXT_CAN_PASTE.load(Ordering::Relaxed)
+    }
+
+    pub fn get_files(_owner: isize) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>> {
+        if let Some(bytes) = wl_paste_type("x-special/gnome-copied-files")
+            && let Some(parsed) = parse_gnome_files(&String::from_utf8_lossy(&bytes))
+        {
+            return Ok(Some(parsed));
+        }
+        if let Some(bytes) = wl_paste_type("text/uri-list") {
+            let paths = parse_uri_list(&String::from_utf8_lossy(&bytes));
+            if !paths.is_empty() {
+                return Ok(Some((paths, Transfer::Copy)));
+            }
+        }
+        Ok(state().lock().ok().and_then(|g| g.files.clone()))
+    }
+
+    pub fn get_content(_owner: isize) -> anyhow::Result<Option<Content>> {
+        let types = wl_list_types();
+        if types.iter().any(|t| t == "image/png")
+            && let Some(png) = wl_paste_type("image/png")
+        {
+            return Ok(Some(Content::Png(png)));
+        }
+        if types.iter().any(|t| t == "text/plain;charset=utf-8" || t == "text/plain")
+            && let Some(txt) = wl_paste_type("text/plain;charset=utf-8").or_else(|| wl_paste_type("text/plain"))
+        {
+            return Ok(Some(Content::Text(String::from_utf8_lossy(&txt).into_owned())));
+        }
+        let cached = state().lock().ok().and_then(|g| g.content.clone());
+        Ok(cached.map(|c| match c {
+            CachedContent::Png(p) => Content::Png(p),
+            CachedContent::Text(t) => Content::Text(t),
+        }))
+    }
+
+    pub fn set_image(_owner: isize, _w: u32, _h: u32, _rgba: &[u8], png: &[u8]) -> anyhow::Result<()> {
+        if let Ok(mut g) = state().lock() {
+            g.content = Some(CachedContent::Png(png.to_vec()));
+        }
+        EXT_CAN_PASTE.store(true, Ordering::Relaxed);
+        SEQ.fetch_add(1, Ordering::Relaxed);
+        spawn_wl_copy("image/png", png.to_vec());
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn gnome_clipboard_uri_roundtrip_handles_spaces_and_unicode() {
+            let paths = vec![
+                PathBuf::from("/home/user/My Docs/گزارش نهایی.pdf"),
+                PathBuf::from("/tmp/hello world.txt"),
+            ];
+            let encoded = encode_gnome_files(&paths, Transfer::Move);
+            let (decoded, kind) = parse_gnome_files(&encoded).unwrap();
+            assert_eq!(kind, Transfer::Move);
+            assert_eq!(decoded, paths);
+            assert_eq!(parse_uri_list("# comment\r\nfile:///tmp/a%20b.txt\r\n"), vec![PathBuf::from("/tmp/a b.txt")]);
+        }
+    }
 }
 
 pub mod complete {
@@ -1170,7 +1434,10 @@ pub mod fileactions {
             matches!(e.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc" | "woff" | "woff2")
         })
     }
-    pub fn is_runnable(_p: &Path) -> bool { false }
+    pub fn is_runnable(p: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+    }
     pub fn is_msi(_p: &Path) -> bool { false }
     pub fn is_disk_image(p: &Path) -> bool {
         p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("iso"))
@@ -1307,7 +1574,24 @@ pub mod fileactions {
         if worked { Ok(()) } else { Err(first_error.unwrap_or_else(|| anyhow::anyhow!("the wallpaper was not set"))) }
     }
 
-    pub fn install_font_for_user(_path: &Path) -> anyhow::Result<PathBuf> { anyhow::bail!("not implemented on Linux yet") }
+    pub fn install_font_for_user(path: &Path) -> anyhow::Result<PathBuf> {
+        let name = path.file_name().ok_or_else(|| anyhow::anyhow!("font path has no file name"))?;
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| dirs::data_local_dir())
+            .ok_or_else(|| anyhow::anyhow!("cannot determine user data directory"))?;
+        let dir = base.join("fonts");
+        std::fs::create_dir_all(&dir)?;
+        let dst = dir.join(name);
+        std::fs::copy(path, &dst)?;
+        if crate::on_path("fc-cache") {
+            let mut cmd = std::process::Command::new("fc-cache");
+            cmd.args(["-f"]).arg(&dir);
+            let _ = crate::spawn_detached(cmd, "fc-cache");
+        }
+        Ok(dst)
+    }
 
     #[cfg(test)]
     mod wallpaper_tests {
@@ -3026,8 +3310,17 @@ pub mod openrules {
     pub fn open_in_order(path: &Path, _key: rf_core::sort::SortKey, _ascending: bool) -> anyhow::Result<Opened> {
         open(path)
     }
-    pub fn open_in(_program: &str, _file: &Path) -> anyhow::Result<()> {
-        anyhow::bail!("open_in not implemented on Linux yet")
+    pub fn open_in(program: &str, file: &Path) -> anyhow::Result<()> {
+        let p = program.trim();
+        anyhow::ensure!(!p.is_empty(), "empty program name");
+        if p.ends_with(".desktop") && crate::on_path("gtk-launch") {
+            let mut cmd = std::process::Command::new("gtk-launch");
+            cmd.arg(p).arg(file);
+            return crate::spawn_detached(cmd, p);
+        }
+        let mut cmd = std::process::Command::new(p);
+        cmd.arg(file);
+        crate::spawn_detached(cmd, p)
     }
 }
 
@@ -3665,18 +3958,31 @@ pub mod shell {
     pub fn records_recent(_path: &Path) -> bool { false }
     pub fn set_terminal(_program: &str, _profile: &str) {}
     pub fn is_windows_terminal(_program: &str) -> bool { false }
-    pub fn open(_path: &Path) -> anyhow::Result<()> { anyhow::bail!("open not implemented on Linux yet") }
-    pub fn open_with(_path: &Path) -> anyhow::Result<()> { anyhow::bail!("open_with not implemented on Linux yet") }
-    pub fn open_with_dialog(_owner: isize, _path: &Path) -> anyhow::Result<()> {
-        anyhow::bail!("open_with_dialog not implemented on Linux yet")
+    pub fn open(path: &Path) -> anyhow::Result<()> {
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(path);
+        crate::spawn_detached(cmd, "xdg-open")
+    }
+    pub fn open_with(path: &Path) -> anyhow::Result<()> {
+        open(path)
+    }
+    pub fn open_with_dialog(_owner: isize, path: &Path) -> anyhow::Result<()> {
+        open(path)
     }
     pub fn properties(_path: &Path) -> anyhow::Result<()> { Ok(()) }
-    pub fn run_program(_program: &Path, _args: &str, _dir: Option<&Path>) -> anyhow::Result<()> {
-        anyhow::bail!("run_program not implemented on Linux yet")
+    pub fn run_program(program: &Path, args: &str, dir: Option<&Path>) -> anyhow::Result<()> {
+        let mut cmd = std::process::Command::new(program);
+        for arg in crate::thumbnails::split_args(args) {
+            cmd.arg(arg);
+        }
+        if let Some(d) = dir {
+            cmd.current_dir(d);
+        }
+        crate::spawn_detached(cmd, &program.display().to_string())
     }
     /// The terminal programs tried when `$TERMINAL` names none, in the order they are preferred: the desktop's own first,
     /// then the common ones.
-    const TERMINALS: &[&str] = &["x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal", "alacritty", "kitty", "wezterm", "foot", "xterm"];
+    const TERMINALS: &[&str] = &["x-terminal-emulator", "ptyxis", "kgx", "gnome-terminal", "konsole", "xfce4-terminal", "alacritty", "kitty", "wezterm", "foot", "xterm"];
 
     /// The terminal to start: `$TERMINAL` when it is set and installed (the user's own choice), else the first of
     /// [`TERMINALS`] that is. `installed` says whether a program is there (the tests give their own answer).
@@ -3696,12 +4002,10 @@ pub mod shell {
     pub fn terminal_args(program: &str, dir: &Path) -> Vec<String> {
         let d = dir.to_string_lossy().into_owned();
         match Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or(program) {
-            "gnome-terminal" | "xfce4-terminal" => vec!["--working-directory".into(), d],
+            "ptyxis" | "kgx" | "gnome-terminal" | "xfce4-terminal" | "alacritty" | "foot" => vec!["--working-directory".into(), d],
             "konsole" => vec!["--workdir".into(), d],
             "wezterm" => vec!["start".into(), "--cwd".into(), d],
             "kitty" => vec!["--directory".into(), d],
-            "alacritty" => vec!["--working-directory".into(), d],
-            "foot" => vec!["--working-directory".into(), d],
             _ => Vec::new(),
         }
     }
@@ -3759,6 +4063,8 @@ pub mod shell {
         #[test]
         fn the_folder_is_named_the_way_each_terminal_takes_it() {
             let d = Path::new("/tmp/a folder");
+            assert_eq!(terminal_args("ptyxis", d), ["--working-directory", "/tmp/a folder"]);
+            assert_eq!(terminal_args("kgx", d), ["--working-directory", "/tmp/a folder"]);
             assert_eq!(terminal_args("gnome-terminal", d), ["--working-directory", "/tmp/a folder"]);
             assert_eq!(terminal_args("/usr/bin/konsole", d), ["--workdir", "/tmp/a folder"]);
             assert_eq!(terminal_args("wezterm", d), ["start", "--cwd", "/tmp/a folder"]);
@@ -3775,7 +4081,9 @@ pub mod shell {
             let mark = d.join("mark");
             let script = d.join("gnome-terminal");
             std::fs::write(&script, format!("#!/bin/sh\nprintf \"%s|%s\\n\" \"$PWD\" \"$*\" > {}\n", mark.display())).unwrap();
+            assert!(!crate::fileactions::is_runnable(&script));
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(crate::fileactions::is_runnable(&script));
             let old = std::env::var_os("TERMINAL");
             // SAFETY: this test is the only one that sets TERMINAL, and it puts back what was there before it ends
             unsafe { std::env::set_var("TERMINAL", &script) };
