@@ -784,27 +784,31 @@ pub mod indexer {
     use std::path::{Path, PathBuf};
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum State { Building, Ready, Failed }
-    pub fn start(_roots: Vec<PathBuf>, _dir: PathBuf) {}
-    pub fn stop() {}
-    pub fn status() -> Vec<(PathBuf, State, usize, usize)> { Vec::new() }
-    pub fn entries_so_far() -> Vec<(PathBuf, usize)> { Vec::new() }
-    pub fn local_roots(_hard_drives: bool) -> Vec<PathBuf> { Vec::new() }
-    pub fn network_roots() -> Vec<PathBuf> { Vec::new() }
-    pub fn roots_for_letters(_letters: &[String]) -> Vec<PathBuf> { Vec::new() }
-    pub fn running() -> bool { false }
-    pub fn search(_query: &str, _under: &Path, _include_hidden: bool, _max: usize) -> Option<Vec<PathBuf>> { None }
-    pub fn search_ranked(_query: &str, _under: &Path, _include_hidden: bool, _max: usize, _rank: &(dyn Fn(&str) -> Option<i32> + Sync)) -> Option<Vec<(i32, PathBuf)>> { None }
-    pub fn search_ranked_entries(
-        _pattern: &str,
-        _under: &Path,
-        _include_hidden: bool,
-        _dirs_only: bool,
-        _max: usize,
-        _rank: &(dyn Fn(&str) -> Option<i32> + Sync),
-    ) -> Option<Vec<(i32, PathBuf, bool)>> {
-        None
+    pub fn start(roots: Vec<PathBuf>, dir: PathBuf) { crate::search_fast::indexer_impl::start(roots, dir); }
+    pub fn stop() { crate::search_fast::indexer_impl::stop(); }
+    pub fn status() -> Vec<(PathBuf, State, usize, usize)> { crate::search_fast::indexer_impl::status() }
+    pub fn entries_so_far() -> Vec<(PathBuf, usize)> { crate::search_fast::indexer_impl::entries_so_far() }
+    pub fn local_roots(hard_drives: bool) -> Vec<PathBuf> { crate::search_fast::indexer_impl::local_roots(hard_drives) }
+    pub fn network_roots() -> Vec<PathBuf> { crate::search_fast::indexer_impl::network_roots() }
+    pub fn roots_for_letters(letters: &[String]) -> Vec<PathBuf> { crate::search_fast::indexer_impl::roots_for_letters(letters) }
+    pub fn running() -> bool { crate::search_fast::indexer_impl::running() }
+    pub fn search(query: &str, under: &Path, include_hidden: bool, max: usize) -> Option<Vec<PathBuf>> {
+        crate::search_fast::indexer_impl::search(query, under, include_hidden, max)
     }
-    pub fn release_drive(_letter: char) -> usize { 0 }
+    pub fn search_ranked(query: &str, under: &Path, include_hidden: bool, max: usize, rank: &(dyn Fn(&str) -> Option<i32> + Sync)) -> Option<Vec<(i32, PathBuf)>> {
+        crate::search_fast::indexer_impl::search_ranked(query, under, include_hidden, max, rank)
+    }
+    pub fn search_ranked_entries(
+        pattern: &str,
+        under: &Path,
+        include_hidden: bool,
+        dirs_only: bool,
+        max: usize,
+        rank: &(dyn Fn(&str) -> Option<i32> + Sync),
+    ) -> Option<Vec<(i32, PathBuf, bool)>> {
+        crate::search_fast::indexer_impl::search_ranked_entries(pattern, under, include_hidden, dirs_only, max, rank)
+    }
+    pub fn release_drive(letter: char) -> usize { crate::search_fast::indexer_impl::release_drive(letter) }
 }
 
 pub mod inputlang {

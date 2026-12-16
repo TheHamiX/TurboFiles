@@ -13,6 +13,7 @@ pub(crate) mod fastio;
 mod inotify;
 pub mod lockers;
 pub mod platform;
+pub(crate) mod search_fast;
 mod stubs;
 mod thumbnails;
 

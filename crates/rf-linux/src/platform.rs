@@ -3646,11 +3646,11 @@ pub mod search {
     }
 
     pub fn search(
-        _query: &SearchQuery,
-        _cancel: &dyn Fn() -> bool,
-        _on_batch: &mut dyn FnMut(Vec<SearchHit>),
+        query: &SearchQuery,
+        cancel: &dyn Fn() -> bool,
+        on_batch: &mut dyn FnMut(Vec<SearchHit>),
     ) -> anyhow::Result<SearchStats> {
-        Ok(SearchStats::default())
+        crate::search_fast::run_search(query, cancel, on_batch)
     }
 }
 
