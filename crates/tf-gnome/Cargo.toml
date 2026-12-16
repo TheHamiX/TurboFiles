@@ -1,0 +1,19 @@
+[package]
+name = "tf-gnome"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rusfiles"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libadwaita = { version = "0.9", features = ["v1_6"] }
+rf-linux = { path = "../rf-linux" }
+rf-core.workspace = true
+rf-archive.workspace = true
+anyhow.workspace = true
+dirs.workspace = true
+chrono.workspace = true

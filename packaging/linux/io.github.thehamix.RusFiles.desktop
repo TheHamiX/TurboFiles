@@ -1,0 +1,13 @@
+[Desktop Entry]
+Name=RusFiles
+GenericName=File Manager
+Comment=Native GNOME file manager written in Rust with GTK4, Libadwaita, and rf-linux Turbo I/O
+Exec=rusfiles %U
+Icon=system-file-manager
+Terminal=false
+Type=Application
+Categories=System;FileManager;FileTools;
+MimeType=inode/directory;
+StartupNotify=true
+StartupWMClass=io.github.thehamix.RusFiles
+Keywords=files;folders;nautilus;gnome;manager;archive;rusfiles;

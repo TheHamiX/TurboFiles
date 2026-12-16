@@ -169,11 +169,32 @@ cargo test --profile fast -p rf-linux --test turbo_bench -- --ignored --nocaptur
 
 ---
 
+## RusFiles (Native GTK4 + Libadwaita Edition)
+
+In addition to the GPUI frontend (`TurboFiles`), this repository includes **RusFiles** ([`crates/tf-gnome`](crates/tf-gnome)) — a **3.6 MB** pure-GNOME / Fedora Workstation redesign written in **Rust + GTK4 + Libadwaita**, directly powered by `rf-linux` and `rf-archive`:
+
+- **100% Native GNOME Look & Feel:** `adw::NavigationSplitView` sidebar (Places + live devices/mounts with usage bars), `adw::HeaderBar`, `adw::TabBar` + `adw::TabView`, breadcrumb Pathbar (`Ctrl+L`), virtualized List & Grid views, and native `adw::PreferencesDialog` Properties with interactive POSIX `chmod` permissions.
+- **Beyond Stock Nautilus:** Dual-pane **Split View (`F3`)**, browsing & smart-extracting **ZIP / 7z / TAR / RAR** archives as folders, parallel `getdents64` search (`Ctrl+F`), `FICLONE` / `copy_file_range` / `openat` transfers, and real-time ms folder scan timing.
+
+### Build & Install RusFiles (Fedora 45+)
+
+```bash
+sudo dnf install -y gtk4-devel libadwaita-devel
+cargo build --release -p tf-gnome --bin rusfiles
+install -m 0755 target/release/rusfiles ~/.local/bin/rusfiles
+install -m 0644 packaging/linux/io.github.thehamix.RusFiles.desktop ~/.local/share/applications/
+update-desktop-database ~/.local/share/applications
+rusfiles ~
+```
+
+---
+
 ## Workspace Structure
 
 | Crate | Purpose |
 |---|---|
-| [`crates/rf-app`](crates/rf-app) | GPUI desktop interface, tabs, dual panes, preview, settings, DirectLook |
+| [`crates/tf-gnome`](crates/tf-gnome) | **RusFiles**: 100% native GNOME (GTK4 + Libadwaita) file manager on `rf-linux` & `rf-archive` |
+| [`crates/rf-app`](crates/rf-app) | **TurboFiles**: GPUI desktop interface, tabs, dual panes, preview, settings, DirectLook |
 | [`crates/rf-linux`](crates/rf-linux) | Native Linux platform & Turbo I/O backend (`getdents64`, `statx`, `FICLONE`, `copy_file_range`, `unlinkat`, parallel search, Wayland desktop hooks) |
 | [`crates/rf-core`](crates/rf-core) | Shared cross-platform core models, thumbnails, text loading, sorting |
 | [`crates/rf-archive`](crates/rf-archive) | Archive browsing and extraction (ZIP, 7z, TAR, RAR via `rarchive`, ISO/UDF) |
