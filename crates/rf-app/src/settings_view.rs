@@ -6617,14 +6617,28 @@ fn download_update_now(cx: &mut App) {
     .detach();
 }
 
+#[cfg(target_os = "linux")]
+const REPO_URL: &str = "https://github.com/TheHamiX/TurboFiles";
+#[cfg(not(target_os = "linux"))]
 const REPO_URL: &str = "https://github.com/gelenmedya/rustyfiles";
+#[cfg(not(target_os = "linux"))]
 const SITE_URL: &str = "https://rustyfiles.com";
+#[cfg(not(target_os = "linux"))]
 const DISCORD_URL: &str = "https://discord.gg/rustyfiles";
+#[cfg(target_os = "linux")]
+const ISSUES_URL: &str = "https://github.com/TheHamiX/TurboFiles/issues/new";
+#[cfg(not(target_os = "linux"))]
 const ISSUES_URL: &str = "https://github.com/gelenmedya/rustyfiles/issues/new";
+#[cfg(target_os = "linux")]
+const RELEASES_URL: &str = "https://github.com/TheHamiX/TurboFiles/releases";
+#[cfg(not(target_os = "linux"))]
 const RELEASES_URL: &str = "https://github.com/gelenmedya/rustyfiles/releases";
+#[cfg(target_os = "linux")]
+const UPSTREAM_URL: &str = "https://github.com/gelenmedya/rustyfiles";
 
 /// The About page's top: the logo beside the name (the brand wordmark, as on rustyfiles.com and the speed test card), drawn once per
 /// theme at twice its size so it stays sharp up to 200 % scaling.
+#[cfg(not(target_os = "linux"))]
 fn about_wordmark(p: &Palette) -> AnyElement {
     use std::sync::{Arc, Mutex};
     static DRAWN: Mutex<[Option<Arc<gpui_kit::RenderImage>>; 2]> = Mutex::new([None, None]);
@@ -6647,6 +6661,74 @@ fn about_wordmark(p: &Palette) -> AnyElement {
         .into_any_element()
 }
 
+#[cfg(target_os = "linux")]
+fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
+    let ver = crate::installer::version_full();
+    let version = format!("{} {ver}", t!("Sürüm:"));
+    let pp = *p;
+    vec![
+        div()
+            .px_1()
+            .pt_2()
+            .pb_3()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().text_2xl().font_weight(FontWeight::BOLD).text_color(p.text).child("TurboFiles"))
+            .child(div().text_xs().text_color(p.text_secondary).child("Linux Turbo Edition · by TheHamiX (GPL-3.0-or-later)"))
+            .into_any_element(),
+        card(
+            p,
+            L::FolderOpen,
+            "TurboFiles",
+            Some(&version),
+            button("copy-ver", p, t!("Kopyala"), move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(format!("TurboFiles {ver}")))),
+        ),
+        section(p, "GitHub"),
+        link_row(p, "gh-star", L::Star, "Star TurboFiles on GitHub", Some("TheHamiX/TurboFiles — native Wayland/GPUI fork with Linux Turbo I/O."), |_, _| open_url(REPO_URL)),
+        link_row(p, "gh-issue", L::MessageSquare, t!("Hata bildir ya da öneride bulun"), None, |_, _| open_url(ISSUES_URL)),
+        link_row(p, "gh-notes", L::ScrollText, t!("Sürüm notları"), Some("Latest AppImage builds and release notes"), |_, _| open_url(RELEASES_URL)),
+        section(p, "License & Attribution"),
+        card(
+            p,
+            L::Library,
+            "GNU GPL v3.0 or later",
+            Some("Copyright (C) 2026 TheHamiX — Linux Turbo modifications and distribution."),
+            div().into_any_element(),
+        ),
+        link_row(p, "upstream-credit", L::FolderOpen, "Based on rustyfiles (MIT License)", Some("Copyright (c) 2026 Özer Güzel (gelenmedya)"), |_, _| open_url(UPSTREAM_URL)),
+        link_row(p, "open-log", L::FolderOpen, t!("Kayıt ve ayar klasörünü aç"), settings::app_dir().map(|d| d.display().to_string()).as_deref(), |_, cx| {
+            if let Some(d) = settings::app_dir() {
+                crate::open_main_window_in_front(Some(rf_core::history::Location::Path(d)), cx);
+            }
+        }),
+        expander(
+            "libs",
+            p,
+            L::Library,
+            t!("Üçüncü taraf kütüphaneler"),
+            None,
+            None,
+            move || {
+                [
+                    ("rustyfiles core & UI (gelenmedya)", "MIT"),
+                    ("GPUI", "Apache-2.0"),
+                    ("gpui-kit", "Apache-2.0"),
+                    ("Lucide icons", "ISC"),
+                    ("zip, sevenz-rust2, tar, flate2, zstd", "MIT / Apache-2.0"),
+                    ("notify", "CC0 / Artistic-2.0"),
+                    ("chrono, serde, toml", "MIT / Apache-2.0"),
+                ]
+                .iter()
+                .map(|(n, l)| sub(&pp, n, Some(l), div().into_any_element()))
+                .collect()
+            },
+            cx,
+        ),
+    ]
+}
+
+#[cfg(not(target_os = "linux"))]
 fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     let ver = crate::installer::version_full();
     let version = format!("{} {ver}", t!("Sürüm:"));

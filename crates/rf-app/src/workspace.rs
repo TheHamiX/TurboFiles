@@ -350,6 +350,8 @@ fn show_tab_drag_popup(
             let make_opts = |disp| WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), pill))),
                 display_id: disp,
+                #[cfg(target_os = "linux")]
+                app_id: Some("turbofiles".to_string()),
                 titlebar: None,
                 focus: false,
                 show: false,
@@ -10364,7 +10366,11 @@ impl Render for Workspace {
         });
         // Taskbar title follows the active folder. With a plain hyphen, as Windows' own titles have ("Downloads - File Explorer");
         // the em dash was the odd one out on the taskbar and in Alt+Tab (discussion 861).
-        let title = format!("{} - rustyfiles", self.active_tab().read(cx).title(cx));
+        #[cfg(target_os = "linux")]
+        let app_name = "TurboFiles";
+        #[cfg(not(target_os = "linux"))]
+        let app_name = "rustyfiles";
+        let title = format!("{} - {app_name}", self.active_tab().read(cx).title(cx));
         if title != self.last_title {
             window.set_window_title(&title);
             self.last_title = title;

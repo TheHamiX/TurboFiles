@@ -1,0 +1,13 @@
+[Desktop Entry]
+Name=TurboFiles
+GenericName=File Manager
+Comment=High-performance GPU-accelerated Linux file manager by TheHamiX
+Exec=turbofiles %U
+Icon=turbofiles
+Terminal=false
+Type=Application
+Categories=System;FileManager;FileTools;
+MimeType=inode/directory;
+StartupNotify=true
+StartupWMClass=turbofiles
+Keywords=files;folders;explorer;manager;archive;turbo;

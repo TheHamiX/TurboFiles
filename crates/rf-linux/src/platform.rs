@@ -1,7 +1,7 @@
-//! Scaffolding implementations for the Linux platform layer.
-//!
-//! Only the minimum needed to compile `rf-app` and open a working window on
-//! Linux lives here for now (`known`, `drives`, `listing`, `encoding`, `osver`,
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 TheHamiX <https://github.com/TheHamiX/TurboFiles>
+
+//! Native Linux platform layer for TurboFiles (`known`, `drives`, `listing`, `encoding`, `osver`,
 //! `single_instance`, `handover`). Full freedesktop implementations (Trash,
 //! UDisks2, inotify, `copy_file_range`, icon themes, `xdg-mime`) will replace
 //! these stubs in follow-up PRs.

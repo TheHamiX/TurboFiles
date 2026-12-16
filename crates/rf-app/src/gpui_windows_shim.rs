@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 TheHamiX <https://github.com/TheHamiX/TurboFiles>
+
 //! No-op `gpui_windows` shim for non-Windows builds (Linux / macOS).
 
 use std::sync::atomic::AtomicBool;

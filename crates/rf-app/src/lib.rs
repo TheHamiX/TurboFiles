@@ -578,6 +578,8 @@ fn open_main_window_handle(
     let options = WindowOptions {
         window_bounds: Some(bounds),
         display_id,
+        #[cfg(target_os = "linux")]
+        app_id: Some("turbofiles".to_string()),
         window_min_size: Some(size(px(720.), px(420.))),
         window_background: crate::theme::window_material(WindowBackgroundAppearance::MicaBackdrop),
         ..TitleBar::window_options()

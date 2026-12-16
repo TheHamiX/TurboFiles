@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 TheHamiX <https://github.com/TheHamiX/TurboFiles>
+
 //! Copy, move and permanent delete on Linux, behind `fileops`, `fastcopy` and `fastdelete`.
 //! Uses `getdents64`, `statx`, `FICLONE` (instant CoW reflink when supported), `copy_file_range`,
 //! parallel worker pools, and parallel `unlinkat` while keeping the `Tracker` contract intact:

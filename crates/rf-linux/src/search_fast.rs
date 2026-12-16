@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 TheHamiX <https://github.com/TheHamiX/TurboFiles>
+
 //! Parallel `getdents64` recursive search and lightweight in-memory Linux path indexer.
 
 use std::collections::HashMap;

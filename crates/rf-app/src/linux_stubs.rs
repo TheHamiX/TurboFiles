@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 TheHamiX <https://github.com/TheHamiX/TurboFiles>
+
 //! Minimal no-op stubs for Windows-only OS-replacement subsystems (`dock`, `shell`, `snip`,
 //! `admin_helper`, `installer`, `cursor_blur`) on non-Windows targets.
 #![allow(dead_code, unused_variables, unused_imports)]
@@ -279,9 +282,9 @@ pub mod installer {
     use gpui_kit::{App, AsyncApp};
     use crate::settings::Settings;
 
-    pub const REPO: &str = "https://github.com/TheHamiX/rustyfiles";
-    pub const APP_ID: &str = "rustyfiles";
-    pub const DONATE: &str = "https://www.buymeacoffee.com/ozerguzel";
+    pub const REPO: &str = "https://github.com/TheHamiX/TurboFiles";
+    pub const APP_ID: &str = "turbofiles";
+    pub const DONATE: &str = "https://github.com/TheHamiX/TurboFiles";
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum State {
@@ -315,7 +318,7 @@ pub mod installer {
         version.contains('-')
     }
     pub fn version_full() -> String {
-        env!("CARGO_PKG_VERSION").to_string()
+        "1.3.0-turbo.1".to_string()
     }
     pub fn version() -> String {
         env!("CARGO_PKG_VERSION").to_string()

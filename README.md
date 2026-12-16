@@ -1,16 +1,16 @@
 <div align="center">
 
-# rustyfiles — Linux Turbo Edition
+# TurboFiles
 
-**A native Linux (Wayland / GPUI) high-performance fork of [rustyfiles](https://github.com/gelenmedya/rustyfiles).**  
+**High-performance native Linux (Wayland / GPUI) file manager by [@TheHamiX](https://github.com/TheHamiX).**  
 Tabs, dual panes, archives as folders, Quick Look-style previews, and a kernel-accelerated Linux I/O engine that never freezes the UI.
 
 <p>
-  <a href="https://github.com/TheHamiX/rustyfiles/releases/latest"><img alt="Download AppImage (x86_64)" src="https://img.shields.io/badge/Download_AppImage-x86__64-ff6a1a?style=for-the-badge&logo=linux&logoColor=white"></a>
-  <a href="https://github.com/TheHamiX/rustyfiles"><img alt="Linux Wayland / GPUI" src="https://img.shields.io/badge/Wayland_%2F_GPUI-Native-232326?style=for-the-badge&logo=wayland&logoColor=white"></a>
+  <a href="https://github.com/TheHamiX/TurboFiles/releases/latest"><img alt="Download AppImage (x86_64)" src="https://img.shields.io/badge/Download_AppImage-x86__64-ff6a1a?style=for-the-badge&logo=linux&logoColor=white"></a>
+  <a href="https://github.com/TheHamiX/TurboFiles"><img alt="Wayland / GPUI Native" src="https://img.shields.io/badge/Wayland_%2F_GPUI-Native-232326?style=for-the-badge&logo=wayland&logoColor=white"></a>
   <img alt="Rust 2024" src="https://img.shields.io/badge/Rust-100%25_Native-232326?style=for-the-badge&logo=rust&logoColor=white">
-  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-3d3d44?style=for-the-badge"></a>
-  <a href="https://github.com/gelenmedya/rustyfiles"><img alt="Upstream" src="https://img.shields.io/badge/Upstream-gelenmedya%2Frustyfiles-232326?style=for-the-badge&logo=github&logoColor=white"></a>
+  <a href="LICENSE"><img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue?style=for-the-badge"></a>
+  <a href="https://github.com/gelenmedya/rustyfiles"><img alt="Based on rustyfiles (MIT)" src="https://img.shields.io/badge/Based_on-rustyfiles_(MIT)-3d3d44?style=for-the-badge&logo=github&logoColor=white"></a>
 </p>
 
 </div>
@@ -26,11 +26,12 @@ Tabs, dual panes, archives as folders, Quick Look-style previews, and a kernel-a
 
 ---
 
-## Why This Fork Exists
+## About TurboFiles
 
-[`gelenmedya/rustyfiles`](https://github.com/gelenmedya/rustyfiles) built an exceptional GPU-accelerated file manager in Rust, primarily targeting Windows and macOS while leaving `crates/rf-linux` as early scaffolding.
+**TurboFiles** is a GPLv3-licensed Linux desktop file manager forked from [`gelenmedya/rustyfiles`](https://github.com/gelenmedya/rustyfiles) and re-engineered for Linux:
 
-This fork (`TheHamiX/rustyfiles`) brings the **full `rf-app` GPUI desktop experience natively to Linux (Wayland)** and replaces the baseline POSIX file operations in `rf-linux` with a zero-allocation, syscall-minimal **Linux Turbo Engine** — keeping Windows and macOS code paths untouched behind `cfg` attributes.
+- **Native GPUI Wayland Desktop App:** Compiled natively for Linux with Wayland `app_id` integration (`turbofiles`), zero-warning startup, native `fontconfig` UI & monospace font resolution, `~/.config/turbofiles` settings isolation, and GNOME `.desktop` integration.
+- **Linux Turbo I/O Engine (`crates/rf-linux`):** Replaces baseline POSIX calls with zero-allocation `getdents64` + `DirentArena`, parallel `statx`, `FICLONE` CoW reflinks, in-kernel `copy_file_range`, directory-fd-relative `openat` / `unlinkat` worker pools, and parallel name indexing.
 
 ---
 
@@ -39,7 +40,7 @@ This fork (`TheHamiX/rustyfiles`) brings the **full `rf-app` GPUI desktop experi
 Measured on **Fedora Linux 45 (Workstation Edition)** (`7.3.8-300.fc45.x86_64`), **11th Gen Intel Core i5-1145G7 (8 threads)**, **15 GiB RAM**, **NVMe `ext4`** (`/var/tmp`), using the built-in reproducible benchmark suite ([`crates/rf-linux/tests/turbo_bench.rs`](crates/rf-linux/tests/turbo_bench.rs)).  
 Every number below is the **median of 3 runs** (`--profile fast`):
 
-| Operation | Workload | Baseline (`rf-linux` initial) | Linux Turbo (`HEAD`) | Speedup / Throughput |
+| Operation | Workload | Baseline (`rf-linux` initial) | TurboFiles (`HEAD`) | Speedup / Throughput |
 |---|---|--:|--:|--:|
 | **Directory Listing** (`list_dir_100k`) | 100,000 files in one folder | `104.59 ms` | **`52.60 ms`** *(best `46.4 ms`)* | **~2.0× faster** (~1.90M–2.15M entries/s) |
 | **Small-File Copy** (`copy_10k_small`) | 10 subdirs × 1,000 × 4 KiB files (40 MiB) | `32,395.29 ms` (`309 files/s`) | **`202.12 ms`** (`49,477 files/s`) | **160.3× faster** |
@@ -81,10 +82,10 @@ flowchart LR
 
 ## Native Linux Desktop Integration
 
-- **Zero-Warning Wayland Startup & System Fonts**: Resolves native distro UI and monospace fonts via `fontconfig` (`fc-match`) + GPUI font system enumeration (`crates/rf-app/src/settings.rs`), syncs `gpui_kit::base::Theme` typography tokens, and cleanly suppresses the hardcoded upstream `.SystemUIFont` / `DejaVu Sans Mono` startup probes (`crates/rf-app/src/logfile.rs`) while preserving all real font/application warnings and errors.
+- **Zero-Warning Wayland Startup & System Fonts**: Resolves native distro UI and monospace fonts via `fontconfig` (`fc-match`) + GPUI font system enumeration (`crates/rf-app/src/settings.rs`), syncs `gpui_kit::base::Theme` typography tokens, and suppresses only the hardcoded upstream `.SystemUIFont` / `DejaVu Sans Mono` startup probes (`crates/rf-app/src/logfile.rs`) while preserving all real font/application warnings and errors.
 - **Wayland Clipboard**: Copy/paste text, file lists, and images seamlessly via `wl-copy` / `wl-paste` (`crates/rf-linux/src/platform.rs`).
 - **Desktop Launch, Open-With & Terminal**: `xdg-open`, custom `openrules::open_in` / `openwith::invoke`, automatic native terminal detection (`ptyxis`, `kgx`, `gnome-terminal`, `konsole`, `kitty`, `alacritty`, etc.), and user-level font installation (`~/.local/share/fonts` + `fc-cache`).
-- **Rich Previews**: Hardware-friendly image decoding, animated GIF playback, lossless EXIF/user image rotation, and fast multi-page PDF previews via `pdfinfo` + `pdftoppm`.
+- **Rich Previews**: Image decoding, animated GIF playback, image rotation, and multi-page PDF previews via `pdfinfo` + `pdftoppm`.
 
 ---
 
@@ -92,16 +93,17 @@ flowchart LR
 
 ### Option A: Prebuilt AppImage (`x86_64`)
 
-Download the latest single-file AppImage from [GitHub Releases](https://github.com/TheHamiX/rustyfiles/releases/latest) (direct download: [`rustyfiles-1.3.0-linux-turbo.1-x86_64.AppImage`](https://github.com/TheHamiX/rustyfiles/releases/download/v1.3.0-linux-turbo.1/rustyfiles-1.3.0-linux-turbo.1-x86_64.AppImage)):
+Download the latest single-file AppImage from [GitHub Releases](https://github.com/TheHamiX/TurboFiles/releases/latest) (direct download: [`TurboFiles-1.3.0-turbo.1-x86_64.AppImage`](https://github.com/TheHamiX/TurboFiles/releases/download/v1.3.0-turbo.1/TurboFiles-1.3.0-turbo.1-x86_64.AppImage)):
 
 ```bash
-curl -fL -o ~/Applications/rustyfiles.AppImage \
-  https://github.com/TheHamiX/rustyfiles/releases/download/v1.3.0-linux-turbo.1/rustyfiles-1.3.0-linux-turbo.1-x86_64.AppImage
-chmod +x ~/Applications/rustyfiles.AppImage
-~/Applications/rustyfiles.AppImage ~
+mkdir -p ~/Applications
+curl -fL -o ~/Applications/TurboFiles.AppImage \
+  https://github.com/TheHamiX/TurboFiles/releases/download/v1.3.0-turbo.1/TurboFiles-1.3.0-turbo.1-x86_64.AppImage
+chmod +x ~/Applications/TurboFiles.AppImage
+~/Applications/TurboFiles.AppImage ~
 ```
 
-### Option B: Build & Install from Source (including local AppImage)
+### Option B: Build & Install from Source (including AppImage)
 
 #### 1. System Dependencies
 
@@ -130,36 +132,28 @@ sudo dnf install -y \
 
 </details>
 
-#### 2. Clone & Build
+#### 2. Clone, Build & Install
 
 Requires a recent stable Rust toolchain (`rustup`).
 
 ```bash
-git clone https://github.com/TheHamiX/rustyfiles.git
-cd rustyfiles
+git clone https://github.com/TheHamiX/TurboFiles.git
+cd TurboFiles
 
 # Fast optimized build (great for daily builds & testing)
 cargo build --profile fast -p rf-app --bin rustyfiles
 
-# Full release build
-cargo build --release -p rf-app --bin rustyfiles
-
-# Build a standalone x86_64 AppImage and install it to ~/Applications, ~/.local/bin, and app menu
+# Build release x86_64 AppImage and install ~/Applications/TurboFiles.AppImage,
+# ~/.local/bin/turbofiles, icons, and GNOME .desktop launcher:
 ./scripts/build-appimage.sh --install
 ```
 
 #### 3. Run Safely
 
-Launch with an isolated config directory when testing so your main settings stay clean:
+Launch with an isolated config directory when testing so your main `~/.config/turbofiles` settings stay untouched:
 
 ```bash
-RUSTYFILES_CONFIG_DIR=/tmp/rf-test RUSTYFILES_MULTI_INSTANCE=1 ./target/fast/rustyfiles ~
-```
-
-Or run the release binary directly:
-
-```bash
-./target/release/rustyfiles ~
+TURBOFILES_CONFIG_DIR=/tmp/tf-test RUSTYFILES_MULTI_INSTANCE=1 turbofiles ~
 ```
 
 #### 4. Run Tests & Benchmarks
@@ -188,8 +182,8 @@ cargo test --profile fast -p rf-linux --test turbo_bench -- --ignored --nocaptur
 
 ---
 
-## Upstream & License
+## License & Upstream Attribution
 
-- **Upstream project:** [`gelenmedya/rustyfiles`](https://github.com/gelenmedya/rustyfiles) — huge thanks to the upstream author and contributors for creating `rustyfiles` and open-sourcing it.
+- **TurboFiles** (`Copyright (C) 2026 TheHamiX`) and all Linux Turbo additions and modifications (`crates/rf-linux/`, Wayland/GPUI port, AppImage tooling, and TurboFiles branding) are licensed under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`) — see [`LICENSE`](LICENSE).
+- **Upstream project:** Based on [`gelenmedya/rustyfiles`](https://github.com/gelenmedya/rustyfiles) (`Copyright (c) 2026 Özer Güzel (gelenmedya)`), whose unmodified upstream code remains available under the **MIT License** — see [`LICENSE-UPSTREAM-MIT`](LICENSE-UPSTREAM-MIT).
 - **UI Framework:** Built with [GPUI](https://gpui.rs) and [gpui-kit](https://github.com/longbridge/gpui-kit).
-- **License:** MIT License — see [`LICENSE`](LICENSE).

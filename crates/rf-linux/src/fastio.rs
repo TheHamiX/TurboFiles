@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 TheHamiX <https://github.com/TheHamiX/TurboFiles>
+
 //! Low-level Linux fast I/O primitives (`getdents64`, `statx`, `FICLONE`, `copy_file_range`, `unlinkat`).
 
 use std::cell::RefCell;

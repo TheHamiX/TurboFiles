@@ -3811,29 +3811,42 @@ show_hidden = true").unwrap();
     }
 }
 
-/// Where data that can be rebuilt lives (remembered folder sizes): `%LOCALAPPDATA%\rustyfiles`,
-/// or `RUSTYFILES_CONFIG_DIR` when set, so test copies keep their data apart.
-pub fn local_data_dir() -> Option<std::path::PathBuf> {
-    if let Some(d) = std::env::var_os("RUSTYFILES_CONFIG_DIR").filter(|d| !d.is_empty()) {
+fn env_config_dir_override() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    if let Some(d) = std::env::var_os("TURBOFILES_CONFIG_DIR").filter(|d| !d.is_empty()) {
         return Some(std::path::PathBuf::from(d));
+    }
+    std::env::var_os("RUSTYFILES_CONFIG_DIR").filter(|d| !d.is_empty()).map(std::path::PathBuf::from)
+}
+
+#[cfg(target_os = "linux")]
+const APP_DIR_NAME: &str = "turbofiles";
+#[cfg(not(target_os = "linux"))]
+const APP_DIR_NAME: &str = "rustyfiles";
+
+/// Where data that can be rebuilt lives (remembered folder sizes): `%LOCALAPPDATA%\rustyfiles`,
+/// or `TURBOFILES_CONFIG_DIR` / `RUSTYFILES_CONFIG_DIR` when set, so test copies keep their data apart.
+pub fn local_data_dir() -> Option<std::path::PathBuf> {
+    if let Some(d) = env_config_dir_override() {
+        return Some(d);
     }
     // the portable copy keeps everything in its own folder (issue 71)
     if let Some(d) = rf_win::portable::data_dir() {
         return Some(d);
     }
-    dirs::data_local_dir().map(|d| d.join("rustyfiles"))
+    dirs::data_local_dir().map(|d| d.join(APP_DIR_NAME))
 }
 
-/// `%APPDATA%\rustyfiles`, or `RUSTYFILES_CONFIG_DIR` when set (portable use, tests).
+/// `%APPDATA%\rustyfiles`, or `TURBOFILES_CONFIG_DIR` / `RUSTYFILES_CONFIG_DIR` when set (portable use, tests).
 pub fn app_dir() -> Option<std::path::PathBuf> {
-    if let Some(d) = std::env::var_os("RUSTYFILES_CONFIG_DIR").filter(|d| !d.is_empty()) {
-        return Some(std::path::PathBuf::from(d));
+    if let Some(d) = env_config_dir_override() {
+        return Some(d);
     }
     // the portable copy: its own `data` folder (`rf_win::portable`, issue 71)
     if let Some(d) = rf_win::portable::data_dir() {
         return Some(d);
     }
-    dirs::config_dir().map(|d| d.join("rustyfiles"))
+    dirs::config_dir().map(|d| d.join(APP_DIR_NAME))
 }
 
 #[cfg(test)]

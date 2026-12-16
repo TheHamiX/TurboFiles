@@ -1,4 +1,7 @@
-//! Linux platform layer for rustyfiles.
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 TheHamiX <https://github.com/TheHamiX/TurboFiles>
+
+//! Linux platform layer for TurboFiles.
 //!
 //! This crate is compiled as an empty stub on non-Linux targets so that
 //! `cargo test --workspace` on Windows and macOS pays zero cost and pulls no
