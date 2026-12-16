@@ -68,6 +68,15 @@ thread_local! {
 
 /// The items of a Properties window as one value that is equal for the same items in any order and any letter case.
 fn same_items(paths: &[PathBuf]) -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    let mut key: Vec<String> = paths
+        .iter()
+        .map(|p| {
+            let s = p.to_string_lossy();
+            if s == "/" { "/".to_string() } else { s.trim_end_matches('/').to_string() }
+        })
+        .collect();
+    #[cfg(not(target_os = "linux"))]
     let mut key: Vec<String> = paths.iter().map(|p| p.to_string_lossy().trim_end_matches('\\').to_lowercase()).collect();
     key.sort();
     key.dedup();
@@ -356,9 +365,98 @@ fn attrs_from(v: [Option<bool>; 7]) -> Attrs {
 }
 
 /// What a single item's background load brings.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct LinuxPerm {
+    loaded: bool,
+    mode: u32,
+    orig_mode: u32,
+    owner: String,
+    group: String,
+    symlink_target: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_unix_name(file: &str, id: u32) -> String {
+    let id_str = id.to_string();
+    if let Ok(text) = std::fs::read_to_string(file) {
+        for line in text.lines() {
+            let mut parts = line.split(':');
+            if let (Some(name), _, Some(uid)) = (parts.next(), parts.next(), parts.next())
+                && uid == id_str
+            {
+                return name.to_string();
+            }
+        }
+    }
+    id_str
+}
+
+#[cfg(target_os = "linux")]
+fn format_unix_mode(mode: u32) -> String {
+    let tri = |shift: u32| -> [char; 3] {
+        [
+            if (mode >> (shift + 2)) & 1 != 0 { 'r' } else { '-' },
+            if (mode >> (shift + 1)) & 1 != 0 { 'w' } else { '-' },
+            if (mode >> shift) & 1 != 0 { 'x' } else { '-' },
+        ]
+    };
+    let u = tri(6);
+    let g = tri(3);
+    let o = tri(0);
+    format!(
+        "{}{}{}{}{}{}{}{}{:} ({:04o})",
+        u[0], u[1], u[2], g[0], g[1], g[2], o[0], o[1], o[2],
+        mode & 0o7777
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_perm(path: &Path) -> LinuxPerm {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return LinuxPerm::default();
+    };
+    let mode = meta.mode() & 0o7777;
+    let owner = resolve_unix_name("/etc/passwd", meta.uid());
+    let group = resolve_unix_name("/etc/group", meta.gid());
+    let symlink_target = if meta.file_type().is_symlink() {
+        std::fs::read_link(path).ok().map(|p| p.display().to_string())
+    } else {
+        None
+    };
+    LinuxPerm {
+        loaded: true,
+        mode,
+        orig_mode: mode,
+        owner,
+        group,
+        symlink_target,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_perm(path: &Path, mode: u32, recurse: bool, cancel: &AtomicBool) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let targets = if recurse && path.is_dir() {
+        walk(path, cancel)
+    } else {
+        vec![path.to_path_buf()]
+    };
+    for target in targets {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Loaded {
     info: Option<Result<Info, String>>,
+    #[cfg(target_os = "linux")]
+    linux_perm: LinuxPerm,
     blocked: bool,
     /// Named data streams (NTFS alternate data streams): (name, bytes).
     streams: Vec<(String, u64)>,
@@ -394,6 +492,8 @@ pub struct PropsView {
     images: Entity<ImageCache>,
     page: Page,
     info: Option<Result<Info, String>>,
+    #[cfg(target_os = "linux")]
+    linux_perm: LinuxPerm,
     folder: Option<Option<rf_win::foldersize::FolderSize>>,
     totals: Option<Totals>,
     media: Vec<(&'static str, String)>,
@@ -523,6 +623,8 @@ impl PropsView {
             images,
             page: Page::General,
             info: None,
+            #[cfg(target_os = "linux")]
+            linux_perm: LinuxPerm::default(),
             folder: None,
             totals: None,
             media: Vec::new(),
@@ -584,6 +686,10 @@ impl PropsView {
             cx.spawn_in(window, async move |this, cx| {
                 let l = task.await;
                 let _ = this.update_in(cx, |v, window, cx| {
+                    #[cfg(target_os = "linux")]
+                    {
+                        v.linux_perm = l.linux_perm;
+                    }
                     v.blocked = l.blocked;
                     v.streams = l.streams;
                     v.caps = l.caps;
@@ -852,8 +958,13 @@ impl PropsView {
 
     /// An edit that writes the file itself or something stored in it.
     fn file_dirty(&self, cx: &App) -> bool {
+        #[cfg(target_os = "linux")]
+        let perm_dirty = self.linux_perm.loaded && self.linux_perm.mode != self.linux_perm.orig_mode;
+        #[cfg(not(target_os = "linux"))]
+        let perm_dirty = false;
         self.renamed_to(cx).is_some()
             || self.attrs.changed()
+            || perm_dirty
             || (self.blocked && self.unblock)
             || self.link_now(cx) != self.link_loaded
             || self.url_now(cx).is_some()
@@ -906,6 +1017,8 @@ impl PropsView {
         let compress = a.compressed.changed().then_some(a.compressed.now).flatten();
         let encrypt = a.encrypted.changed().then_some(a.encrypted.now).flatten();
         let recurse = self.recurse;
+        #[cfg(target_os = "linux")]
+        let linux_chmod = (self.linux_perm.loaded && self.linux_perm.mode != self.linux_perm.orig_mode).then_some(self.linux_perm.mode);
         let paths = self.paths.clone();
         let unblock = self.blocked && self.unblock;
         let link = self.link_now(cx).filter(|d| Some(d) != self.link_loaded.as_ref());
@@ -941,6 +1054,10 @@ impl PropsView {
             }
             if unblock {
                 rf_win::fileinfo::unblock(&paths[0]).map_err(|e| named(&paths[0], &e))?;
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(mode) = linux_chmod {
+                apply_linux_perm(&paths[0], mode, recurse, &cancel).map_err(|e| named(&paths[0], &e))?;
             }
             for p in &paths {
                 let tree = recurse && p.is_dir();
@@ -1033,6 +1150,10 @@ impl PropsView {
                         }
                         v.paths = paths;
                         v.attrs.commit();
+                        #[cfg(target_os = "linux")]
+                        {
+                            v.linux_perm.orig_mode = v.linux_perm.mode;
+                        }
                         v.recurse = false;
                         if v.unblock {
                             (v.blocked, v.unblock) = (false, false);
@@ -1163,31 +1284,43 @@ impl PropsView {
         }
         let Some(path) = self.single() else { return pages };
         let Some(Ok(info)) = &self.info else { return pages };
-        if self.link.is_some() {
-            pages.push((Page::Shortcut, t!("Kısayol")));
-        }
-        if self.web_shortcut.is_some() {
-            pages.push((Page::WebShortcut, t!("Kısayol")));
-        }
-        if self.compat_exe.is_some() {
-            pages.push((Page::Compat, t!("Uyumluluk")));
-        }
-        pages.push((Page::Security, t!("Güvenlik")));
-        if !info.is_dir {
-            pages.push((Page::Details, t!("Ayrıntılar")));
-        }
-        if self.signatures.is_some() {
-            pages.push((Page::Signatures, t!("Dijital imzalar")));
-        }
-        if info.is_dir {
-            pages.push((Page::Sharing, t!("Paylaşım")));
-            if self.drive.is_none() && !is_root(path) {
-                pages.push((Page::Customize, t!("Özelleştir")));
+        #[cfg(target_os = "linux")]
+        {
+            let _ = path;
+            if !info.is_dir {
+                pages.push((Page::Details, t!("Ayrıntılar")));
+                pages.push((Page::Hashes, t!("Karmalar")));
             }
-        } else {
-            pages.push((Page::Hashes, t!("Karmalar")));
+            return pages;
         }
-        pages
+        #[cfg(not(target_os = "linux"))]
+        {
+            if self.link.is_some() {
+                pages.push((Page::Shortcut, t!("Kısayol")));
+            }
+            if self.web_shortcut.is_some() {
+                pages.push((Page::WebShortcut, t!("Kısayol")));
+            }
+            if self.compat_exe.is_some() {
+                pages.push((Page::Compat, t!("Uyumluluk")));
+            }
+            pages.push((Page::Security, t!("Güvenlik")));
+            if !info.is_dir {
+                pages.push((Page::Details, t!("Ayrıntılar")));
+            }
+            if self.signatures.is_some() {
+                pages.push((Page::Signatures, t!("Dijital imzalar")));
+            }
+            if info.is_dir {
+                pages.push((Page::Sharing, t!("Paylaşım")));
+                if self.drive.is_none() && !is_root(path) {
+                    pages.push((Page::Customize, t!("Özelleştir")));
+                }
+            } else {
+                pages.push((Page::Hashes, t!("Karmalar")));
+            }
+            pages
+        }
     }
 
     // ---------- rendering ----------
@@ -1282,29 +1415,127 @@ impl PropsView {
 
         // (the attributes of an item inside an archive cannot be set: there is no file to set them on)
         if !self.in_archive() {
+            #[cfg(target_os = "linux")]
+            if let Some(perm_card) = self.render_linux_permissions(p, cx) {
+                out.push(perm_card);
+            }
+            #[cfg(not(target_os = "linux"))]
             out.push(self.render_attrs(p, cx));
         }
 
-        if self.blocked {
-            let on = self.unblock;
-            out.push(card(
+        #[cfg(not(target_os = "linux"))]
+        {
+            if self.blocked {
+                let on = self.unblock;
+                out.push(card(
+                    p,
+                    vec![
+                        section(p, t!("Güvenlik")),
+                        note(p, t!("Bu dosya başka bir bilgisayardan geldi. Windows, bilgisayarınızı korumak için onu engelleyebilir.")),
+                        check_row(p, "unblock", t!("Engellemeyi kaldır"), Some(on), cx.listener(move |v, _, _, cx| {
+                            v.unblock = !on;
+                            cx.notify();
+                        })),
+                    ],
+                ));
+            }
+            out.push(
+                link_button(p, "win-props", L::ExternalLink, t!("Windows özellikleri (önceki sürümler ve diğerleri)…"))
+                    .when(self.in_archive(), |d| d.hidden()).on_click(cx.listener(|v, _, _, _| v.windows_properties()))
+                    .into_any_element(),
+            );
+        }
+        out
+    }
+
+    #[cfg(target_os = "linux")]
+    fn render_linux_permissions(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.linux_perm.loaded || self.single().is_none() {
+            return None;
+        }
+        let lp = &self.linux_perm;
+        let mode = lp.mode;
+        let is_dir = self.is_dir();
+        let owner_group = format!("{}:{}", lp.owner, lp.group);
+        let perm_text = format_unix_mode(mode);
+
+        let mut rows = vec![
+            section(p, "Permissions & Ownership"),
+            row(p, "Owner", owner_group),
+            row(p, "Mode", perm_text),
+        ];
+        if let Some(target) = &lp.symlink_target {
+            rows.push(row(p, "Link target", target.clone()));
+        }
+
+        if !is_dir {
+            let exec_all = (mode & 0o111) != 0;
+            rows.push(check_row(
                 p,
-                vec![
-                    section(p, t!("Güvenlik")),
-                    note(p, t!("Bu dosya başka bir bilgisayardan geldi. Windows, bilgisayarınızı korumak için onu engelleyebilir.")),
-                    check_row(p, "unblock", t!("Engellemeyi kaldır"), Some(on), cx.listener(move |v, _, _, cx| {
-                        v.unblock = !on;
-                        cx.notify();
-                    })),
-                ],
+                "exec-program",
+                "Allow executing file as program",
+                Some(exec_all),
+                cx.listener(move |v, _, _, cx| {
+                    if exec_all {
+                        v.linux_perm.mode &= !0o111;
+                    } else {
+                        v.linux_perm.mode |= 0o111;
+                    }
+                    cx.notify();
+                }),
             ));
         }
-        out.push(
-            link_button(p, "win-props", L::ExternalLink, t!("Windows özellikleri (önceki sürümler ve diğerleri)…"))
-                .when(self.in_archive(), |d| d.hidden()).on_click(cx.listener(|v, _, _, _| v.windows_properties()))
-                .into_any_element(),
-        );
-        out
+
+        let bit_pill = |id: &'static str, label: &'static str, bit: u32, cx: &mut Context<Self>| {
+            let on = (mode & bit) != 0;
+            div()
+                .id(id)
+                .px_2p5()
+                .py(px(3.))
+                .rounded(theme::RADIUS_SM)
+                .border_1()
+                .border_color(if on { p.accent } else { p.border })
+                .bg(if on { p.accent.opacity(0.18) } else { p.tile_bg })
+                .text_xs()
+                .text_color(if on { p.text } else { p.text_secondary })
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.85))
+                .child(label)
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.linux_perm.mode ^= bit;
+                    cx.notify();
+                }))
+        };
+
+        let scopes: [(&'static str, &str, u32, (&'static str, &'static str, &'static str)); 3] = [
+            ("owner", "Owner", 6, ("perm-ur", "perm-uw", "perm-ux")),
+            ("group", "Group", 3, ("perm-gr", "perm-gw", "perm-gx")),
+            ("other", "Others", 0, ("perm-or", "perm-ow", "perm-ox")),
+        ];
+        for (_, title, shift, (ir, iw, ix)) in scopes {
+            rows.push(
+                h_flex()
+                    .w_full()
+                    .py(px(4.))
+                    .gap_2()
+                    .items_center()
+                    .child(div().w(px(120.)).text_sm().text_color(p.text_secondary).child(title))
+                    .child(bit_pill(ir, "Read", 0o4 << shift, cx))
+                    .child(bit_pill(iw, "Write", 0o2 << shift, cx))
+                    .child(bit_pill(ix, "Execute", 0o1 << shift, cx))
+                    .into_any_element(),
+            );
+        }
+
+        if is_dir && lp.mode != lp.orig_mode {
+            let on = self.recurse;
+            rows.push(check_row(p, "recurse-perm", "Apply permissions to enclosed files", Some(on), cx.listener(move |v, _, _, cx| {
+                v.recurse = !on;
+                cx.notify();
+            })));
+        }
+
+        Some(card(p, rows))
     }
 
     fn render_attrs(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -1996,6 +2227,10 @@ fn load_one(p: &Path) -> Loaded {
         return l;
     }
     let info = rf_win::fileinfo::info(p).map_err(|e| e.to_string());
+    #[cfg(target_os = "linux")]
+    {
+        l.linux_perm = read_linux_perm(p);
+    }
     let is_dir = info.as_ref().is_ok_and(|i| i.is_dir);
     let is_file = info.as_ref().is_ok_and(|i| !i.is_dir);
     l.blocked = is_file && rf_win::fileinfo::zone_blocked(p);

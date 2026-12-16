@@ -18,9 +18,11 @@ use crate::gpui_windows_shim::hybrid;
 use crate::fluent_menu::{self, Item, Menu, MenuIcon};
 use crate::select_box::{Choice, select_box};
 use crate::i18n::Lang;
+#[cfg(not(target_os = "linux"))]
+use crate::settings::{DialogPlacement, ProgramCommands, RendererPref};
 use crate::settings::{
-    self, AnimPref, BackdropPref, ClickPref, DatePref, DefaultView, DeletePref, DialogPlacement, FolderAnimPref, IconThemePref, IdePref, PlaceholderIconsPref,
-    ProgramCommands, RendererPref, Settings, StartupPref, ThemePref,
+    self, AnimPref, BackdropPref, ClickPref, DatePref, DefaultView, DeletePref, FolderAnimPref, IconThemePref, IdePref, PlaceholderIconsPref,
+    Settings, StartupPref, ThemePref,
 };
 use crate::settings_nav::{self as nav, Cat, Place, Sub};
 use crate::t;
@@ -2329,6 +2331,7 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         sw("quick-rows", p, s.menu.quick_as_rows, |s, v| s.menu.quick_as_rows = v),
     ));
     // Windows' pictures in the menus without the rest of the Explorer look (issue 407); in that look they are there already
+    #[cfg(not(target_os = "linux"))]
     if !s.windows_file_explorer_theme {
         v.push(card(
             p,
@@ -2338,6 +2341,7 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             sw("menu-win-icons", p, s.menu_windows_icons, |s, v| s.menu_windows_icons = v),
         ));
     }
+    #[cfg(not(target_os = "linux"))]
     v.push(card(
         p,
         L::ListFilter,
@@ -2345,6 +2349,7 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Bazı uygulamalar (NanaZip gibi) komutlarını hem Windows 11'in yeni menüsüne hem klasik menüye ekler; menüde yalnızca biri gösterilir. Kapalıyken yeni menüdeki, açıkken klasik menüdeki kalır.")),
         sw("classic-cmds", p, s.menu.prefer_classic_commands, |s, v| s.menu.prefer_classic_commands = v),
     ));
+    #[cfg(not(target_os = "linux"))]
     v.push(card(
         p,
         L::Layers,
@@ -2363,6 +2368,7 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         ),
     ));
     v.push(hidden_commands_card(p, s));
+    #[cfg(not(target_os = "linux"))]
     v.push(card(
         p,
         L::Menu,
@@ -2371,6 +2377,7 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         sw("always-classic", p, s.menu.always_classic, |s, v| s.menu.always_classic = v),
     ));
     // (Shift+right-click opened the classic menu until issue 833; kept as a choice, off)
+    #[cfg(not(target_os = "linux"))]
     v.push(card(
         p,
         L::Menu,
@@ -2378,6 +2385,7 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Kapalıyken Shift+sağ tık rustyfiles'ın menüsünü bütün komutlarıyla açar.")),
         sw("shift-classic", p, s.menu.shift_classic, |s, v| s.menu.shift_classic = v),
     ));
+    #[cfg(not(target_os = "linux"))]
     v.push(card(
         p,
         L::Clock,
@@ -2385,6 +2393,7 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Giriş sayfasındaki son kullanılan öğelere sağ tıklayınca Windows'un menüsü yerine rustyfiles'ın menüsü açılır")),
         sw("home-recent-menu", p, s.menu.home_recent_own_menu, |s, v| s.menu.home_recent_own_menu = v),
     ));
+    #[cfg(not(target_os = "linux"))]
     v.push(card(
         p,
         L::Zap,
@@ -3321,7 +3330,9 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 .children(icon_variant_dropdown(p))
                 .into_any_element(),
         )),
+        #[cfg(not(target_os = "linux"))]
         (ag(AppearanceGroup::Theme), backdrop_card(p, s)),
+        #[cfg(not(target_os = "linux"))]
         (ag(AppearanceGroup::Theme), card(
             p,
             L::Layers,
@@ -3422,6 +3433,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 |s, v| s.folder_animations = v,
             ),
         )),
+        #[cfg(not(target_os = "linux"))]
         (ag(AppearanceGroup::Window), card(
             p,
             L::Folder,
@@ -3429,6 +3441,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             None,
             sw("windows-file-explorer-theme", p, s.windows_file_explorer_theme, |s, v| s.windows_file_explorer_theme = v),
         )),
+        #[cfg(not(target_os = "linux"))]
         (ag(AppearanceGroup::Window), card(
             p,
             L::Ruler,
@@ -3436,6 +3449,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             Some(t!("Windows Dosya Gezgini görünümünde onun ölçüleri: listede ve kenar çubuğunda 12 piksel Segoe UI (açık temada siyah), Ayrıntılar satırları 28, kenar çubuğu satırları 32 piksel")),
             sw("explorer-metrics", p, s.explorer_metrics, |s, v| s.explorer_metrics = v),
         )),
+        #[cfg(not(target_os = "linux"))]
         (ag(AppearanceGroup::Window), card(
             p,
             L::Menu,
@@ -3443,6 +3457,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             Some(t!("Windows Dosya Gezgini görünümünde menüler Windows'un kendi menüsü boyutunda olur: daha sık satırlar ve 12 piksel yazı")),
             sw("compact-menus", p, s.compact_menus, |s, v| s.compact_menus = v),
         )),
+        #[cfg(not(target_os = "linux"))]
         (ag(AppearanceGroup::Toolbar), card(
             p,
             L::PanelTop,
@@ -5018,6 +5033,7 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Boyut sütunu klasörler için dosya boyutlarının toplamı yerine kümelere yuvarlanmış boyutu gösterir; sıralama da buna göre yapılır")),
         sw("folder-on-disk", p, s.folder_size_on_disk, |s, v| s.folder_size_on_disk = v),
     ));
+    #[cfg(not(target_os = "linux"))]
     v.push(card(
         p,
         L::Search,
@@ -5673,7 +5689,9 @@ fn ldropdown<T: Copy + PartialEq + 'static>(id: &'static str, p: &Palette, curre
 
 /// DirectLook (Hızlı Bakış, ayrı program) ayarları.
 fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
-    use crate::settings::{LookBackdrop, LookImageTheme};
+    #[cfg(not(target_os = "linux"))]
+use crate::settings::LookBackdrop;
+use crate::settings::LookImageTheme;
     // DirectLook da yazabilir: sayfa her açılışta dosyadan okunur
     let l = LookSettings::load();
     let enabled = s.directlook_enabled;
@@ -5692,57 +5710,60 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         }),
     )];
     // QuickLook instead (asked on Discord): shown with DirectLook off too, as that is how it is meant to be used
-    let ql = s.space_quicklook;
-    v.push(card(
-        p,
-        L::ScanEye,
-        t!("Boşluk QuickLook'u açsın"),
-        Some(if !s.quicklook_path.is_empty() || crate::quicklook::installed() {
-            t!("Dosyalar QuickLook'a gönderilir ve açık önizleme seçimi izler. DirectLook'u yukarıdan kapatabilirsiniz.")
-        } else {
-            t!("QuickLook kurulu değil: Microsoft Store'dan ya da GitHub'dan (QL-Win/QuickLook) kurulabilir.")
-        }),
-        switch("space-ql", p, ql, move |_, cx| {
-            settings::update(cx, |s| {
-                s.space_quicklook = !ql;
-                if s.space_quicklook {
-                    s.space_seer = false;
-                }
-            })
-        }),
-    ));
-    let seer = s.space_seer;
-    v.push(card(
-        p,
-        L::ScanEye,
-        t!("Space opens Seer"),
-        Some(t!("Seer is a separate app available from 1218.io or the Microsoft Store. An open preview follows the selection.")),
-        switch("space-seer", p, seer, move |_, cx| {
-            settings::update(cx, |s| {
-                s.space_seer = !seer;
-                if s.space_seer {
-                    s.space_quicklook = false;
-                }
-            })
-        }),
-    ));
-    v.push(card(
-        p,
-        L::ScanEye,
-        t!("QuickLook program yolu"),
-        Some(if s.quicklook_path.is_empty() {
-            t!("Otomatik algılanır. Taşınabilir sürümü kullanmak için QuickLook.exe dosyasını seçin.")
-        } else {
-            &s.quicklook_path
-        }),
-        h_flex()
-            .gap_2()
-            .child(button("ql-browse", p, t!("Gözat"), |window, cx| pick_into(window, cx, t!("QuickLook program yolu"), PickTarget::QuickLook)))
-            .when(!s.quicklook_path.is_empty(), |row| {
-                row.child(button("ql-auto", p, t!("Otomatik"), |_, cx| settings::update(cx, |s| s.quicklook_path.clear())))
-            })
-            .into_any_element(),
-    ));
+    #[cfg(not(target_os = "linux"))]
+    {
+        let ql = s.space_quicklook;
+        v.push(card(
+            p,
+            L::ScanEye,
+            t!("Boşluk QuickLook'u açsın"),
+            Some(if !s.quicklook_path.is_empty() || crate::quicklook::installed() {
+                t!("Dosyalar QuickLook'a gönderilir ve açık önizleme seçimi izler. DirectLook'u yukarıdan kapatabilirsiniz.")
+            } else {
+                t!("QuickLook kurulu değil: Microsoft Store'dan ya da GitHub'dan (QL-Win/QuickLook) kurulabilir.")
+            }),
+            switch("space-ql", p, ql, move |_, cx| {
+                settings::update(cx, |s| {
+                    s.space_quicklook = !ql;
+                    if s.space_quicklook {
+                        s.space_seer = false;
+                    }
+                })
+            }),
+        ));
+        let seer = s.space_seer;
+        v.push(card(
+            p,
+            L::ScanEye,
+            t!("Space opens Seer"),
+            Some(t!("Seer is a separate app available from 1218.io or the Microsoft Store. An open preview follows the selection.")),
+            switch("space-seer", p, seer, move |_, cx| {
+                settings::update(cx, |s| {
+                    s.space_seer = !seer;
+                    if s.space_seer {
+                        s.space_quicklook = false;
+                    }
+                })
+            }),
+        ));
+        v.push(card(
+            p,
+            L::ScanEye,
+            t!("QuickLook program yolu"),
+            Some(if s.quicklook_path.is_empty() {
+                t!("Otomatik algılanır. Taşınabilir sürümü kullanmak için QuickLook.exe dosyasını seçin.")
+            } else {
+                &s.quicklook_path
+            }),
+            h_flex()
+                .gap_2()
+                .child(button("ql-browse", p, t!("Gözat"), |window, cx| pick_into(window, cx, t!("QuickLook program yolu"), PickTarget::QuickLook)))
+                .when(!s.quicklook_path.is_empty(), |row| {
+                    row.child(button("ql-auto", p, t!("Otomatik"), |_, cx| settings::update(cx, |s| s.quicklook_path.clear())))
+                })
+                .into_any_element(),
+        ));
+    }
     if !enabled {
         return v;
     }
@@ -5758,57 +5779,61 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         )),
         switch("dl-pictures-open", p, po, move |_, cx| settings::update(cx, |s| s.look_pictures_open = !po)),
     ));
-    v.push(card(
-        p,
-        L::Monitor,
-        t!("Explorer ve masaüstünde de Boşluk ile önizle"),
-        Some(t!("DirectLook arka planda çalışır ve Windows başladığında açılır (bildirim alanında simge); rustyfiles kapalıyken de")),
-        switch("look-wide", p, l.look_system_wide, {
-            let on = l.look_system_wide;
-            move |_, cx| {
-                look_update(cx, |s| s.look_system_wide = !on);
-                if let Some(exe) = crate::look::ipc::exe() {
-                    if let Err(e) = rf_win::dialogs::set_start_with_windows_as("DirectLook", &exe, &["--background"], !on) {
-                        log::warn!("DirectLook start with Windows: {e}");
-                    }
-                }
-                crate::look::ipc::send(crate::look::ipc::Msg::Wake, true);
-            }
-        }),
-    ));
-    if l.look_system_wide && !l.look_ignore_quicklook && crate::look::system::quicklook_running() {
+    #[cfg(not(target_os = "linux"))]
+    {
         v.push(card(
             p,
-            L::TriangleAlert,
-            t!("QuickLook çalışıyor"),
-            Some(t!("İki uygulama aynı tuşu dinlemesin diye sistem geneli kısayol başlatılmadı")),
-            button("look-force", p, t!("Yine de aç"), |window, cx| {
-                look_update(cx, |s| s.look_ignore_quicklook = true);
-                window.refresh();
+            L::Monitor,
+            t!("Explorer ve masaüstünde de Boşluk ile önizle"),
+            Some(t!("DirectLook arka planda çalışır ve Windows başladığında açılır (bildirim alanında simge); rustyfiles kapalıyken de")),
+            switch("look-wide", p, l.look_system_wide, {
+                let on = l.look_system_wide;
+                move |_, cx| {
+                    look_update(cx, |s| s.look_system_wide = !on);
+                    if let Some(exe) = crate::look::ipc::exe() {
+                        if let Err(e) = rf_win::dialogs::set_start_with_windows_as("DirectLook", &exe, &["--background"], !on) {
+                            log::warn!("DirectLook start with Windows: {e}");
+                        }
+                    }
+                    crate::look::ipc::send(crate::look::ipc::Msg::Wake, true);
+                }
             }),
         ));
+        if l.look_system_wide && !l.look_ignore_quicklook && crate::look::system::quicklook_running() {
+            v.push(card(
+                p,
+                L::TriangleAlert,
+                t!("QuickLook çalışıyor"),
+                Some(t!("İki uygulama aynı tuşu dinlemesin diye sistem geneli kısayol başlatılmadı")),
+                button("look-force", p, t!("Yine de aç"), |window, cx| {
+                    look_update(cx, |s| s.look_ignore_quicklook = true);
+                    window.refresh();
+                }),
+            ));
+        }
     }
     let _ = cx;
-    v.extend([
-        section(p, t!("Pencere")),
-        card(
+    v.push(section(p, t!("Pencere")));
+    #[cfg(not(target_os = "linux"))]
+    v.push(card(
+        p,
+        L::Layers,
+        t!("Arka plan"),
+        None,
+        ldropdown(
+            "look-backdrop",
             p,
-            L::Layers,
-            t!("Arka plan"),
-            None,
-            ldropdown(
-                "look-backdrop",
-                p,
-                l.look_backdrop,
-                vec![
-                    (LookBackdrop::Mica, "Mica".into()),
-                    (LookBackdrop::Acrylic, "Acrylic".into()),
-                    (LookBackdrop::Tabbed, t!("Mica (sekmeli)").into()),
-                    (LookBackdrop::None, t!("Düz renk").into()),
-                ],
-                |s, v| s.look_backdrop = v,
-            ),
+            l.look_backdrop,
+            vec![
+                (LookBackdrop::Mica, "Mica".into()),
+                (LookBackdrop::Acrylic, "Acrylic".into()),
+                (LookBackdrop::Tabbed, t!("Mica (sekmeli)").into()),
+                (LookBackdrop::None, t!("Düz renk").into()),
+            ],
+            |s, v| s.look_backdrop = v,
         ),
+    ));
+    v.extend([
         card(p, L::PictureInPicture, t!("Her zaman üstte"), None, lsw("look-top", p, l.look_topmost, |s, v| s.look_topmost = v)),
         card(p, L::PanelBottom, t!("Görev çubuğunda göster"), None, lsw("look-taskbar", p, l.look_show_in_taskbar, |s, v| s.look_show_in_taskbar = v)),
         card(
@@ -5964,28 +5989,36 @@ mod ext_tests {
 
 fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let start_on = rf_win::dialogs::starts_with_windows();
-    let load = hybrid::load_snapshot();
-    let pct = |v: Option<f32>| v.map(crate::i18n::pct).unwrap_or_else(|| "—".into());
-    let live = format!(
-        "{} {} · {} {} · {} {} · {} {:.1} ms · {} {}",
-        t!("Şu an:"),
-        hybrid::current_backend_label(),
-        t!("GPU yükü"),
-        pct(load.gpu_percent),
-        t!("CPU yükü"),
-        pct(load.cpu_percent),
-        t!("son kare"),
-        load.last_frame_ms,
-        hybrid::switch_count(),
-        t!("geçiş")
-    );
+    #[cfg(not(target_os = "linux"))]
+    let live = {
+        let load = hybrid::load_snapshot();
+        let pct = |v: Option<f32>| v.map(crate::i18n::pct).unwrap_or_else(|| "—".into());
+        format!(
+            "{} {} · {} {} · {} {} · {} {:.1} ms · {} {}",
+            t!("Şu an:"),
+            hybrid::current_backend_label(),
+            t!("GPU yükü"),
+            pct(load.gpu_percent),
+            t!("CPU yükü"),
+            pct(load.cpu_percent),
+            t!("son kare"),
+            load.last_frame_ms,
+            hybrid::switch_count(),
+            t!("geçiş")
+        )
+    };
     let dfm_on = crate::DEFAULT_FM.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(target_os = "linux"))]
     let dialogs_on = crate::FILE_DIALOGS.load(std::sync::atomic::Ordering::Relaxed);
     // (only looks: the copy is made when the switch is turned on)
+    #[cfg(not(target_os = "linux"))]
     let has_dll = std::env::current_exe().is_ok_and(|e| e.with_file_name(rf_win::dialog_reg::DLL_NAME).exists());
     // while rustyfiles is the default file manager: archives can be given to it too (only the
     // user can pick the default app, in Windows' own page)
     note_as(Sub::FilesArchives);
+    #[cfg(target_os = "linux")]
+    let archives: Option<AnyElement> = None;
+    #[cfg(not(target_os = "linux"))]
     let archives = dfm_on.then(|| {
         card(
             p,
@@ -6158,14 +6191,15 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         ),
     ]);
     part_at(out.len(), Sub::Performance);
-    out.extend(vec![
-        card(
-            p,
-            L::Activity,
-            t!("Durum çubuğunda performans bilgisi"),
-            Some(t!("Klasörün listelenme süresi ve çizim yöntemi (GPU / CPU)")),
-            sw("perf-info", p, s.show_perf_info, |s, v| s.show_perf_info = v),
-        ),
+    out.push(card(
+        p,
+        L::Activity,
+        t!("Durum çubuğunda performans bilgisi"),
+        Some(t!("Klasörün listelenme süresi ve çizim yöntemi (GPU / CPU)")),
+        sw("perf-info", p, s.show_perf_info, |s, v| s.show_perf_info = v),
+    ));
+    #[cfg(not(target_os = "linux"))]
+    out.push(
         shell(p)
             .child(card_body(
                 p,
@@ -6182,8 +6216,28 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             ))
             .child(div().pl(px(56.)).pr_4().pb_3().text_xs().text_color(p.text_tertiary).child(live))
             .into_any_element(),
-    ]);
+    );
     part_at(out.len(), Sub::Integration);
+    #[cfg(target_os = "linux")]
+    out.push(card(
+        p,
+        L::AppWindow,
+        t!("Varsayılan dosya yöneticisi olarak ayarla"),
+        Some("Sets TurboFiles as the default handler for folders (inode/directory via xdg-mime)."),
+        switch("dfm", p, dfm_on, move |window, _| {
+            let exe = std::env::current_exe().map(|e| rf_win::package::launch_path(&e).display().to_string()).unwrap_or_default();
+            std::thread::spawn(move || {
+                let classes = rf_win::default_fm::CLASSES;
+                let r = if dfm_on { rf_win::default_fm::disable(classes) } else { rf_win::default_fm::enable(&exe, classes) };
+                if let Err(e) = r {
+                    log::warn!("default file manager: {e:#}");
+                }
+                crate::DEFAULT_FM.store(rf_win::default_fm::is_enabled(classes), std::sync::atomic::Ordering::Relaxed);
+            });
+            window.refresh();
+        }),
+    ));
+    #[cfg(not(target_os = "linux"))]
     out.extend(vec![
         card(
             p,
@@ -6215,6 +6269,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     // turned on, and again when it is turned off (the helper and its task are removed then). Shown once a feature uses it
     // (`admin_helper::OFFERED`), or in a debug build, or when it is on already.
     part_at(out.len(), Sub::Admin);
+    #[cfg(not(target_os = "linux"))]
     if crate::admin_helper::OFFERED || cfg!(debug_assertions) || crate::admin_helper::ON.load(std::sync::atomic::Ordering::Relaxed) {
         let on = crate::admin_helper::ON.load(std::sync::atomic::Ordering::Relaxed);
         let busy = crate::admin_helper::busy();
@@ -6243,8 +6298,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     // rustyfiles as the Windows shell from the next sign-in (experimental): the per-user Winlogon Shell value names the guard, which
     // gives Explorer back on its own when the shell cannot run (rf_win::shell_switch). Only an installed copy has the guard.
     part_at(out.len(), Sub::Integration);
-    // (not in the Store edition: Winlogon would have to start the guard from the package's folder, which changes with every Store
-    // update, and a sign-in whose shell is gone falls back to Explorer only through that same guard)
+    #[cfg(not(target_os = "linux"))]
     if let Some(guard) = std::env::current_exe().ok().and_then(|e| rf_win::shell_switch::guard_next_to(&e)).filter(|_| !rf_win::package::is_packaged()) {
         let on = rf_win::shell_switch::is_on(&guard);
         out.push(card(
@@ -6263,8 +6317,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             }),
         ));
     }
-    // another program is the folder handler for this user (Discord, 2026-11-29: File Pilot's leftover entry, its program gone, made
-    // every folder answer "Application not found", and it also wins over the switch above): said, with a way to take its place
+    #[cfg(not(target_os = "linux"))]
     if let Some(other) = rf_win::default_fm::other_folder_handler(rf_win::default_fm::CLASSES) {
         let who = other.program.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| other.command.clone());
         let mut text = t!("{program} klasörleri açan program olarak kayıtlı: Windows klasörleri onunla açar, rustyfiles'ın varsayılan dosya yöneticisi ayarı geçerli olmaz.").replace("{program}", &who);
@@ -6290,133 +6343,136 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     part_at(out.len(), Sub::FilesArchives);
     out.extend(archives);
     part_at(out.len(), Sub::Integration);
-    // other apps' Open / Save / folder dialogs show rustyfiles (needs rustyfiles_dialog.dll)
-    out.push(card(
-        p,
-        L::FolderOpen,
-        t!("Aç / Kaydet pencerelerinde rustyfiles"),
-        Some(if has_dll {
-            t!("Uygulamaların dosya açma, kaydetme ve klasör seçme pencereleri rustyfiles ile açılır. Pencereye kendi seçeneklerini ekleyen uygulamalarda Windows'un penceresi açılır. Açık uygulamalarda, yeniden başlatınca geçerli olur.")
-        } else {
-            t!("rustyfiles_dialog.dll bulunamadı: rustyfiles'ı kurulum betiğiyle kurun.")
-        }),
-        switch("dlg", p, dialogs_on, move |window, _| {
-            if !has_dll && !dialogs_on {
-                return;
-            }
-            std::thread::spawn(move || {
-                let classes = rf_win::dialog_reg::CLASSES;
-                let r = if dialogs_on { rf_win::dialog_reg::disable(classes) } else { crate::dialog_registration(crate::DialogReg::Enable).map(|_| ()) };
-                if let Err(e) = r {
-                    log::warn!("file dialogs: {e:#}");
-                }
-                crate::FILE_DIALOGS.store(rf_win::dialog_reg::is_enabled(classes), std::sync::atomic::Ordering::Relaxed);
-            });
-            window.refresh();
-        }),
-    ));
-    out.push(card(
-        p,
-        L::Sparkles,
-        t!("Aç / Kaydet penceresinde de HyperGlass"),
-        Some(t!("Kapalıyken pencere mattır: arkasındaki program görünmez, yazılar okunaklı kalır. Açıkken ana pencerenin malzemesi kullanılır.")),
-        sw("picker-glass", p, s.picker_see_through, |s, v| s.picker_see_through = v),
-    ));
-    // (issue 473: a dialog kept its sidebar open only after its edge had been dragged wide, which nobody would guess)
-    out.push(card(
-        p,
-        L::PanelLeft,
-        t!("Aç / Kaydet penceresinde kenar çubuğu açık"),
-        Some(t!("Kapalıyken kenar çubuğu bir simge şerididir, üstüne gelince açılır. Pencerede kenarını sürükleyerek de değişir.")),
-        sw("picker-sidebar", p, !s.picker_sidebar_rail, |s, v| s.picker_sidebar_rail = !v),
-    ));
-    // issue 1022: the dialog used to open on the primary monitor even when the app was on a secondary one
-    out.push(card(
-        p,
-        L::Monitor,
-        t!("Aç / Kaydet penceresinin konumu"),
-        Some(t!("Diğer programların Aç / Kaydet penceresi programın olduğu ekranda açılır; konumu buradan seçilir.")),
-        dropdown(
-            "dialog-placement",
-            p,
-            s.dialog_placement,
-            vec![
-                (DialogPlacement::Center, t!("Ekranın ortası").into()),
-                (DialogPlacement::TopLeft, t!("Sol üst köşe").into()),
-            ],
-            |s, v| s.dialog_placement = v,
-        ),
-    ));
-    // the folders some apps' Open / Save windows always start in (set with the pin button of the dialog)
-    for (i, (app, dir)) in s.dialog_folders.iter().enumerate() {
-        let key = app.clone();
+    #[cfg(not(target_os = "linux"))]
+    {
+        // other apps' Open / Save / folder dialogs show rustyfiles (needs rustyfiles_dialog.dll)
         out.push(card(
             p,
-            L::Pin,
-            app.trim_end_matches(".exe"),
-            Some(&format!("{} {dir}", t!("Aç / Kaydet penceresi hep bu klasörde açılır:"))),
-            button(("dlg-folder", i), p, t!("Kaldır"), move |_, cx| {
-                let key = key.clone();
-                crate::settings::update(cx, move |s| {
-                    s.dialog_folders.remove(&key);
+            L::FolderOpen,
+            t!("Aç / Kaydet pencerelerinde rustyfiles"),
+            Some(if has_dll {
+                t!("Uygulamaların dosya açma, kaydetme ve klasör seçme pencereleri rustyfiles ile açılır. Pencereye kendi seçeneklerini ekleyen uygulamalarda Windows'un penceresi açılır. Açık uygulamalarda, yeniden başlatınca geçerli olur.")
+            } else {
+                t!("rustyfiles_dialog.dll bulunamadı: rustyfiles'ı kurulum betiğiyle kurun.")
+            }),
+            switch("dlg", p, dialogs_on, move |window, _| {
+                if !has_dll && !dialogs_on {
+                    return;
+                }
+                std::thread::spawn(move || {
+                    let classes = rf_win::dialog_reg::CLASSES;
+                    let r = if dialogs_on { rf_win::dialog_reg::disable(classes) } else { crate::dialog_registration(crate::DialogReg::Enable).map(|_| ()) };
+                    if let Err(e) = r {
+                        log::warn!("file dialogs: {e:#}");
+                    }
+                    crate::FILE_DIALOGS.store(rf_win::dialog_reg::is_enabled(classes), std::sync::atomic::Ordering::Relaxed);
                 });
+                window.refresh();
             }),
         ));
-    }
-    // the apps whose Open / Save windows stay Windows' own (added with the dialog's own button, issue 371), in a card of their own
-    // that opens: one card per program made the page long (the reporter: "a sub-section ... to keep the menu clean"). A program can
-    // be added here too: one whose dialog fails to come up can't be added from the dialog (issue 371: FreeCAD).
-    {
-        let apps = s.dialog_windows_apps.clone();
-        let pp = *p;
-        let add = button("dlg-windows-add", p, t!("Program ekle…"), |_, cx| {
-            // (on the shell thread, never inside the click: see the index's "Klasör ekle…")
-            let (tx, rx) = futures::channel::oneshot::channel::<Option<std::path::PathBuf>>();
-            let title = t!("Windows'un Aç / Kaydet penceresini alacak program").to_string();
-            let label = t!("Programlar").to_string();
-            rf_win::sta::run(move |owner| {
-                let _ = tx.send(rf_win::dialogs::pick(owner, &title, rf_win::dialogs::Pick::File { filters: &[(&label, "*.exe")] }));
-            });
-            cx.spawn(async move |cx| {
-                let Ok(Some(exe)) = rx.await else { return };
-                let Some(key) = exe.file_name().map(|n| n.to_string_lossy().trim().to_lowercase()).filter(|k| !k.is_empty()) else { return };
-                cx.update(|cx| {
-                    settings::update(cx, move |s| {
-                        if !s.dialog_windows_apps.contains(&key) {
-                            s.dialog_windows_apps.push(key);
-                            s.dialog_windows_apps.sort();
-                        }
-                    })
-                });
-            })
-            .detach();
-        });
-        out.push(expander(
-            "dlg-windows-apps",
+        out.push(card(
             p,
-            L::AppWindow,
-            t!("Windows'un Aç / Kaydet penceresini alan programlar"),
-            None,
-            Some(add),
-            move || {
-                apps.iter()
-                    .enumerate()
-                    .map(|(i, app)| {
-                        let key = app.clone();
-                        sub(
-                            &pp,
-                            app.trim_end_matches(".exe"),
-                            Some(t!("Bu programda Windows'un Aç / Kaydet penceresi açılır.")),
-                            button(("dlg-windows", i), &pp, t!("Kaldır"), move |_, cx| {
-                                let key = key.clone();
-                                crate::settings::update(cx, move |s| s.dialog_windows_apps.retain(|a| *a != key));
-                            }),
-                        )
-                    })
-                    .collect()
-            },
-            cx,
+            L::Sparkles,
+            t!("Aç / Kaydet penceresinde de HyperGlass"),
+            Some(t!("Kapalıyken pencere mattır: arkasındaki program görünmez, yazılar okunaklı kalır. Açıkken ana pencerenin malzemesi kullanılır.")),
+            sw("picker-glass", p, s.picker_see_through, |s, v| s.picker_see_through = v),
         ));
+        // (issue 473: a dialog kept its sidebar open only after its edge had been dragged wide, which nobody would guess)
+        out.push(card(
+            p,
+            L::PanelLeft,
+            t!("Aç / Kaydet penceresinde kenar çubuğu açık"),
+            Some(t!("Kapalıyken kenar çubuğu bir simge şerididir, üstüne gelince açılır. Pencerede kenarını sürükleyerek de değişir.")),
+            sw("picker-sidebar", p, !s.picker_sidebar_rail, |s, v| s.picker_sidebar_rail = !v),
+        ));
+        // issue 1022: the dialog used to open on the primary monitor even when the app was on a secondary one
+        out.push(card(
+            p,
+            L::Monitor,
+            t!("Aç / Kaydet penceresinin konumu"),
+            Some(t!("Diğer programların Aç / Kaydet penceresi programın olduğu ekranda açılır; konumu buradan seçilir.")),
+            dropdown(
+                "dialog-placement",
+                p,
+                s.dialog_placement,
+                vec![
+                    (DialogPlacement::Center, t!("Ekranın ortası").into()),
+                    (DialogPlacement::TopLeft, t!("Sol üst köşe").into()),
+                ],
+                |s, v| s.dialog_placement = v,
+            ),
+        ));
+        // the folders some apps' Open / Save windows always start in (set with the pin button of the dialog)
+        for (i, (app, dir)) in s.dialog_folders.iter().enumerate() {
+            let key = app.clone();
+            out.push(card(
+                p,
+                L::Pin,
+                app.trim_end_matches(".exe"),
+                Some(&format!("{} {dir}", t!("Aç / Kaydet penceresi hep bu klasörde açılır:"))),
+                button(("dlg-folder", i), p, t!("Kaldır"), move |_, cx| {
+                    let key = key.clone();
+                    crate::settings::update(cx, move |s| {
+                        s.dialog_folders.remove(&key);
+                    });
+                }),
+            ));
+        }
+        // the apps whose Open / Save windows stay Windows' own (added with the dialog's own button, issue 371), in a card of their own
+        // that opens: one card per program made the page long (the reporter: "a sub-section ... to keep the menu clean"). A program can
+        // be added here too: one whose dialog fails to come up can't be added from the dialog (issue 371: FreeCAD).
+        {
+            let apps = s.dialog_windows_apps.clone();
+            let pp = *p;
+            let add = button("dlg-windows-add", p, t!("Program ekle…"), |_, cx| {
+                // (on the shell thread, never inside the click: see the index's "Klasör ekle…")
+                let (tx, rx) = futures::channel::oneshot::channel::<Option<std::path::PathBuf>>();
+                let title = t!("Windows'un Aç / Kaydet penceresini alacak program").to_string();
+                let label = t!("Programlar").to_string();
+                rf_win::sta::run(move |owner| {
+                    let _ = tx.send(rf_win::dialogs::pick(owner, &title, rf_win::dialogs::Pick::File { filters: &[(&label, "*.exe")] }));
+                });
+                cx.spawn(async move |cx| {
+                    let Ok(Some(exe)) = rx.await else { return };
+                    let Some(key) = exe.file_name().map(|n| n.to_string_lossy().trim().to_lowercase()).filter(|k| !k.is_empty()) else { return };
+                    cx.update(|cx| {
+                        settings::update(cx, move |s| {
+                            if !s.dialog_windows_apps.contains(&key) {
+                                s.dialog_windows_apps.push(key);
+                                s.dialog_windows_apps.sort();
+                            }
+                        })
+                    });
+                })
+                .detach();
+            });
+            out.push(expander(
+                "dlg-windows-apps",
+                p,
+                L::AppWindow,
+                t!("Windows'un Aç / Kaydet penceresini alan programlar"),
+                None,
+                Some(add),
+                move || {
+                    apps.iter()
+                        .enumerate()
+                        .map(|(i, app)| {
+                            let key = app.clone();
+                            sub(
+                                &pp,
+                                app.trim_end_matches(".exe"),
+                                Some(t!("Bu programda Windows'un Aç / Kaydet penceresi açılır.")),
+                                button(("dlg-windows", i), &pp, t!("Kaldır"), move |_, cx| {
+                                    let key = key.clone();
+                                    crate::settings::update(cx, move |s| s.dialog_windows_apps.retain(|a| *a != key));
+                                }),
+                            )
+                        })
+                        .collect()
+                },
+                cx,
+            ));
+        }
     }
     part_at(out.len(), Sub::ContextMenu);
     out.extend([

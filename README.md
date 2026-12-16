@@ -31,6 +31,7 @@ Tabs, dual panes, archives as folders, Quick Look-style previews, and a kernel-a
 **TurboFiles** is a GPLv3-licensed Linux desktop file manager forked from [`gelenmedya/rustyfiles`](https://github.com/gelenmedya/rustyfiles) and re-engineered for Linux:
 
 - **Native GPUI Wayland Desktop App:** Compiled natively for Linux with Wayland `app_id` integration (`turbofiles`), zero-warning startup, native `fontconfig` UI & monospace font resolution, `~/.config/turbofiles` settings isolation, and GNOME `.desktop` integration.
+- **100% Linux-Native GUI & Desktop Hooks:** Interactive POSIX `chmod` permissions editor (`rwx` / octal + symlink targets) in Properties, real POSIX symbolic links (`Link to ...`) in context menus, `trash:///` URI support, XDG Autostart (`~/.config/autostart/turbofiles.desktop`), `xdg-mime` default file manager registration, and clean Linux-focused Settings with Windows-only panels removed.
 - **Linux Turbo I/O Engine (`crates/rf-linux`):** Replaces baseline POSIX calls with zero-allocation `getdents64` + `DirentArena`, parallel `statx`, `FICLONE` CoW reflinks, in-kernel `copy_file_range`, directory-fd-relative `openat` / `unlinkat` worker pools, and parallel name indexing.
 
 ---
@@ -93,12 +94,12 @@ flowchart LR
 
 ### Option A: Prebuilt AppImage (`x86_64`)
 
-Download the latest single-file AppImage from [GitHub Releases](https://github.com/TheHamiX/TurboFiles/releases/latest) (direct download: [`TurboFiles-1.3.0-turbo.1-x86_64.AppImage`](https://github.com/TheHamiX/TurboFiles/releases/download/v1.3.0-turbo.1/TurboFiles-1.3.0-turbo.1-x86_64.AppImage)):
+Download the latest single-file AppImage from [GitHub Releases](https://github.com/TheHamiX/TurboFiles/releases/latest) (direct download: [`TurboFiles-1.3.0-turbo.2-x86_64.AppImage`](https://github.com/TheHamiX/TurboFiles/releases/download/v1.3.0-turbo.2/TurboFiles-1.3.0-turbo.2-x86_64.AppImage)):
 
 ```bash
 mkdir -p ~/Applications
 curl -fL -o ~/Applications/TurboFiles.AppImage \
-  https://github.com/TheHamiX/TurboFiles/releases/download/v1.3.0-turbo.1/TurboFiles-1.3.0-turbo.1-x86_64.AppImage
+  https://github.com/TheHamiX/TurboFiles/releases/download/v1.3.0-turbo.2/TurboFiles-1.3.0-turbo.2-x86_64.AppImage
 chmod +x ~/Applications/TurboFiles.AppImage
 ~/Applications/TurboFiles.AppImage ~
 ```

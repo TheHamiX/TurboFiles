@@ -621,7 +621,7 @@ impl FolderView {
         }
         // leave a folder (a build output, a huge cache) out of the search index
         if full && single_dir && cx.global::<crate::settings::Settings>().name_index && crate::archive_view::split(&target_dir).is_none() {
-            let key = target_dir.to_string_lossy().trim_end_matches('\\').to_string();
+            let key = target_dir.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
             let out = cx.global::<crate::settings::Settings>().index_excluded.iter().any(|e| e.eq_ignore_ascii_case(&key));
             v.push(
                 Item::action(t!("Aramada dizine alma"), icon(L::SearchSlash), move |_, cx| {
@@ -676,7 +676,9 @@ impl FolderView {
                         }
                     });
                 }));
-            } else if rf_win::fileactions::is_msi(&p) && !in_archive {
+            }
+            #[cfg(windows)]
+            if rf_win::fileactions::is_msi(&p) && !in_archive {
                 // a Windows Installer package: the verbs Windows gives it (it has no "run as administrator"; the installer asks for it
                 // itself), as in Explorer's menu (issue 211)
                 for (label, verb, ic) in [(t!("Kur"), "open", L::Package), (t!("Onar"), "repair", L::Wrench), (t!("Programı kaldır"), "uninstall", L::Trash)] {
@@ -734,6 +736,7 @@ impl FolderView {
         }
         // Print, for files Windows has a print command for (issue 1125; a switch in Settings, off by default). Looked up for a short
         // selection only: each file's type is asked.
+        #[cfg(windows)]
         if mp.print && !in_archive && !items.is_empty() && items.len() <= 32 && items.iter().all(|p| p.is_file() && rf_win::fileactions::has_verb(p, "print")) {
             let files = items.to_vec();
             v.push(Item::action(t!("Yazdır"), icon(L::Printer), move |_, _| {
@@ -845,12 +848,14 @@ impl FolderView {
             v.push(Item::Separator);
             let d = target_dir.clone();
             // "as administrator" is the row's side button, not a row of its own
-            let da = d.clone();
-            v.push(
-                Item::action(t!("Terminalde aç"), icon(L::SquareTerminal), move |_, _| open_terminal(d.clone()))
-                    .hint(crate::keymap_editor::menu_keys("Ctrl+Shift+`", cx))
-                    .side(L::ShieldCheck, t!("Terminalde yönetici olarak aç"), true, move |_, _| open_terminal_admin(da.clone())),
-            );
+            let row = Item::action(t!("Terminalde aç"), icon(L::SquareTerminal), move |_, _| open_terminal(d.clone()))
+                .hint(crate::keymap_editor::menu_keys("Ctrl+Shift+`", cx));
+            #[cfg(windows)]
+            let row = {
+                let da = target_dir.clone();
+                row.side(L::ShieldCheck, t!("Terminalde yönetici olarak aç"), true, move |_, _| open_terminal_admin(da.clone()))
+            };
+            v.push(row);
         }
         if single_dir && can_open_terminal(&target_dir) && crate::addons::installed(INALTERM).is_some() {
             let d = target_dir.clone();
@@ -975,12 +980,14 @@ impl FolderView {
         if mp.terminal && can_open_terminal(dir) {
             let d = dir.to_path_buf();
             // "as administrator" is the row's side button, not a row of its own
-            let da = d.clone();
-            v.push(
-                Item::action(t!("Terminalde aç"), icon(L::SquareTerminal), move |_, _| open_terminal(d.clone()))
-                    .hint(crate::keymap_editor::menu_keys("Ctrl+Shift+`", cx))
-                    .side(L::ShieldCheck, t!("Terminalde yönetici olarak aç"), true, move |_, _| open_terminal_admin(da.clone())),
-            );
+            let row = Item::action(t!("Terminalde aç"), icon(L::SquareTerminal), move |_, _| open_terminal(d.clone()))
+                .hint(crate::keymap_editor::menu_keys("Ctrl+Shift+`", cx));
+            #[cfg(windows)]
+            let row = {
+                let da = dir.to_path_buf();
+                row.side(L::ShieldCheck, t!("Terminalde yönetici olarak aç"), true, move |_, _| open_terminal_admin(da.clone()))
+            };
+            v.push(row);
             if crate::addons::installed(INALTERM).is_some() {
                 let d = dir.to_path_buf();
                 v.push(Item::action(t!("inalterm'de aç"), icon(L::SquareTerminal), move |_, _| open_in_inalterm(d.clone())));
@@ -2113,28 +2120,53 @@ fn remember_more(kind: String, empty: bool) {
     MORE_EMPTY.lock().insert(kind, empty);
 }
 
-/// "<name> - Kısayol.lnk" next to each item (unique name), like Explorer's "Create shortcut".
+/// "<name> - Kısayol.lnk" on Windows, or POSIX symbolic link "Link to <name>" on Linux/Unix.
 fn create_shortcuts(items: Vec<PathBuf>) {
     std::thread::spawn(move || {
-        rf_win::shell::ensure_com();
-        let mut made = Vec::new();
-        for target in items {
-            let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else { continue };
-            let base = format!("{} - {}", name.to_string_lossy(), t!("Kısayol"));
-            let mut link = parent.join(format!("{base}.lnk"));
-            let mut n = 2;
-            while link.exists() {
-                link = parent.join(format!("{base} ({n}).lnk"));
-                n += 1;
+        #[cfg(target_os = "linux")]
+        {
+            let mut made = Vec::new();
+            for target in items {
+                let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else { continue };
+                let base = format!("Link to {}", name.to_string_lossy());
+                let mut link = parent.join(&base);
+                let mut n = 2;
+                while link.symlink_metadata().is_ok() {
+                    link = parent.join(format!("{base} ({n})"));
+                    n += 1;
+                }
+                match std::os::unix::fs::symlink(&target, &link) {
+                    Ok(()) => made.push(link),
+                    Err(e) => log::warn!("symlink: {e:#}"),
+                }
             }
-            match rf_win::shortcut::create(&link, &target) {
-                Ok(()) => made.push(link),
-                Err(e) => log::warn!("shortcut: {e:#}"),
+            if !made.is_empty() {
+                crate::undo::push(crate::undo::UndoOp::CreatedAll { paths: made });
             }
+            return;
         }
-        // (Ctrl+Z takes them away, and does not undo the operation before them: see `paste_shortcuts`)
-        if !made.is_empty() {
-            crate::undo::push(crate::undo::UndoOp::CreatedAll { paths: made });
+        #[cfg(not(target_os = "linux"))]
+        {
+            rf_win::shell::ensure_com();
+            let mut made = Vec::new();
+            for target in items {
+                let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else { continue };
+                let base = format!("{} - {}", name.to_string_lossy(), t!("Kısayol"));
+                let mut link = parent.join(format!("{base}.lnk"));
+                let mut n = 2;
+                while link.exists() {
+                    link = parent.join(format!("{base} ({n}).lnk"));
+                    n += 1;
+                }
+                match rf_win::shortcut::create(&link, &target) {
+                    Ok(()) => made.push(link),
+                    Err(e) => log::warn!("shortcut: {e:#}"),
+                }
+            }
+            // (Ctrl+Z takes them away, and does not undo the operation before them: see `paste_shortcuts`)
+            if !made.is_empty() {
+                crate::undo::push(crate::undo::UndoOp::CreatedAll { paths: made });
+            }
         }
     });
 }

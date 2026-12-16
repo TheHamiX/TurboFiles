@@ -263,7 +263,7 @@ pub mod ctxmenu {
 pub mod default_fm {
     use std::path::PathBuf;
 
-    pub const APP_NAME: &str = "rustyfiles";
+    pub const APP_NAME: &str = "turbofiles";
     pub const CLASSES: &str = "";
 
     #[derive(Debug, Clone)]
@@ -274,7 +274,7 @@ pub mod default_fm {
     }
 
     // The default file manager on Linux is the program of `inode/directory` in mimeapps.list, set with `xdg-mime` (issue 2).
-    pub const DESKTOP_ID: &str = "com.rustyfiles.linux.desktop";
+    pub const DESKTOP_ID: &str = "turbofiles.desktop";
 
     fn query() -> Option<String> {
         let out = std::process::Command::new("xdg-mime").args(["query", "default", "inode/directory"]).output().ok()?;
@@ -292,7 +292,7 @@ pub mod default_fm {
     /// The desktop entry, written for this user when no package installed one (a build run from its folder).
     pub fn entry_text(exe: &str) -> String {
         format!(
-            "[Desktop Entry]\nType=Application\nName=RustyFiles\nGenericName=File Manager\nExec=\"{exe}\" %U\nIcon=rustyfiles\nTerminal=false\nCategories=System;FileTools;FileManager;Utility;Core;\nMimeType=inode/directory;\nStartupWMClass=com.rustyfiles.linux\n"
+            "[Desktop Entry]\nType=Application\nName=TurboFiles\nGenericName=File Manager\nExec=\"{exe}\" %U\nIcon=turbofiles\nTerminal=false\nCategories=System;FileManager;FileTools;\nMimeType=inode/directory;\nStartupWMClass=turbofiles\n"
         )
     }
 
@@ -1579,7 +1579,14 @@ pub mod package {
     use std::path::{Path, PathBuf};
     pub fn full_name() -> Option<String> { None }
     pub fn store_update_available() -> anyhow::Result<bool> { Ok(false) }
-    pub fn launch_path(exe: &Path) -> PathBuf { exe.to_path_buf() }
+    pub fn launch_path(exe: &Path) -> PathBuf {
+        // Inside an AppImage, `current_exe()` points to the ephemeral `/tmp/.mount_*` path; use
+        // the real AppImage path (`$APPIMAGE`) when registering autostart or default-FM entries.
+        std::env::var_os("APPIMAGE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| exe.to_path_buf())
+    }
     pub fn is_packaged() -> bool { false }
 }
 

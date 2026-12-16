@@ -1031,9 +1031,36 @@ pub mod dialogs {
     fn filters_are_written_the_zenity_way() {
         assert_eq!(zenity_filters(&[("Pictures", "*.png;*.jpg")]), vec!["--file-filter=Pictures | *.png *.jpg".to_string()]);
     }
-    pub fn starts_with_windows() -> bool { false }
+    fn autostart_path() -> Option<PathBuf> {
+        dirs::config_dir().map(|d| d.join("autostart").join("turbofiles.desktop"))
+    }
+
+    pub(crate) fn autostart_entry_text(launch_exe: &Path) -> String {
+        format!(
+            "[Desktop Entry]\nType=Application\nName=TurboFiles\nComment=High-performance Linux file manager\nExec=\"{}\" --background\nIcon=turbofiles\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+            launch_exe.display()
+        )
+    }
+
+    pub fn starts_with_windows() -> bool {
+        autostart_path().is_some_and(|p| p.is_file())
+    }
     pub fn starts_with_windows_as(_name: &str) -> bool { false }
-    pub fn set_start_with_windows(_exe: &Path, _on: bool) -> anyhow::Result<()> { Ok(()) }
+    pub fn set_start_with_windows(exe: &Path, on: bool) -> anyhow::Result<()> {
+        let Some(path) = autostart_path() else {
+            anyhow::bail!("no user config directory for XDG autostart");
+        };
+        if on {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let target = crate::stubs::package::launch_path(exe);
+            std::fs::write(&path, autostart_entry_text(&target))?;
+        } else if path.exists() {
+            std::fs::remove_file(&path)?;
+        }
+        Ok(())
+    }
     pub fn set_sign_in_task(_exe: &Path, _on: bool) -> std::io::Result<()> { Ok(()) }
     pub fn set_start_with_windows_as(_name: &str, _exe: &Path, _args: &[&str], _on: bool) -> anyhow::Result<()> { Ok(()) }
 }

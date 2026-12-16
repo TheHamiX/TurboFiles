@@ -185,9 +185,33 @@ pub fn cat_of(sub: Sub) -> Cat {
     info(sub).cat
 }
 
+/// Whether a settings sub-page is applicable on Linux (hides Windows-only Dock/Shell/Admin/QuickLook clutter).
+#[cfg(target_os = "linux")]
+pub fn linux_visible(sub: Sub) -> bool {
+    !matches!(
+        sub,
+        Sub::DockGeneral
+            | Sub::DockLeft
+            | Sub::DockMiddle
+            | Sub::DockRight
+            | Sub::Desktop
+            | Sub::Admin
+            | Sub::HyperMouse
+            | Sub::HyperSearch
+            | Sub::Speed
+    )
+}
+
 /// A category's sub-pages that are ready, in order.
 pub fn subs(cat: Cat) -> Vec<&'static SubInfo> {
-    SUBS.iter().filter(|i| i.cat == cat && i.ready).collect()
+    #[cfg(target_os = "linux")]
+    {
+        SUBS.iter().filter(|i| i.cat == cat && i.ready && linux_visible(i.sub)).collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        SUBS.iter().filter(|i| i.cat == cat && i.ready).collect()
+    }
 }
 
 /// Where Settings stands: a category, and in it a sub-page or (`None`) the category's list of cards.

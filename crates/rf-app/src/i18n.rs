@@ -349,16 +349,59 @@ fn lookup(key: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn linux_adapt(s: &'static str) -> &'static str {
+    match s {
+        "Recycle Bin" => "Trash",
+        "Move to Recycle Bin" => "Move to Trash",
+        "Move to the Recycle Bin?" => "Move to Trash?",
+        "will be moved to the Recycle Bin." => "will be moved to Trash.",
+        "Moving to Recycle Bin:" => "Moving to Trash:",
+        "Restoring from Recycle Bin:" => "Restoring from Trash:",
+        "Empty Recycle Bin" => "Empty Trash",
+        "Empty the Recycle Bin?" => "Empty Trash?",
+        "The Recycle Bin is empty" => "Trash is empty",
+        "Some Recycle Bin items could not be read" => "Some Trash items could not be read",
+        "The Recycle Bin won't take this:" => "Trash cannot accept this item:",
+        "items were not found in the Recycle Bin" => "items were not found in Trash",
+        "Items were not found in the Recycle Bin" => "Items were not found in Trash",
+        "Everything in the bin will be deleted permanently. This cannot be undone." => "Everything in Trash will be deleted permanently. This cannot be undone.",
+        "Open in File Explorer" => "Open in System File Manager",
+        "Create shortcut" => "Create symbolic link",
+        "System follows the Windows light/dark setting" => "System follows the desktop light/dark setting",
+        "System follows the Windows display language" => "System follows the system display language",
+        "Follow Windows" => "Follow Desktop",
+        "Dock and shell" => "Desktop integration",
+        "Windows integration" => "Desktop integration",
+        "Default file manager, Windows shell, Open / Save" => "Default file manager (xdg-mime)",
+        "Open rustyfiles when Windows starts" => "Start TurboFiles on login",
+        "What opens at start, starting with Windows, running in the background" => "What opens at start, launch on login, running in the background",
+        "When on, rustyfiles keeps running in the background and opens when Windows starts (icon in the notification area)" => "When on, TurboFiles keeps running in the background and opens at login",
+        "Local Disk" => "Filesystem",
+        "Recycle Bin and HyperDownload in the list" => "Show Trash in sidebar",
+        "Delete confirmation, Recycle Bin, renaming" => "Delete confirmation, Trash, renaming",
+        "Folders' total size, network drives, Everything" => "Folder total size and mount points",
+        "Animations, menus, the File Explorer look, status bar" => "Animations, menus, status bar",
+        other => other,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[inline]
+fn linux_adapt(s: &'static str) -> &'static str {
+    s
+}
+
 /// Translates a Turkish literal. Missing entries fall back to English, then to the Turkish text.
 pub fn t(tr: &'static str) -> &'static str {
     if is_tr() {
         return tr;
     }
     match lookup(tr) {
-        Some(s) => s,
+        Some(s) => linux_adapt(s),
         None => {
             log::debug!("i18n: missing text for {tr:?}");
-            tr
+            linux_adapt(tr)
         }
     }
 }
@@ -371,7 +414,7 @@ pub fn t_tip(tr: &'static str) -> String {
         return tr.to_string();
     }
     if let Some(s) = lookup(tr) {
-        return s.to_string();
+        return linux_adapt(s).to_string();
     }
     match tr.split_once("  (") {
         Some((words, key)) => format!("{}  ({key}", t(words)),
@@ -403,19 +446,19 @@ pub fn td(s: &str) -> String {
         return s.to_string();
     }
     if let Some(t) = lookup(s) {
-        return t.to_string();
+        return linux_adapt(t).to_string();
     }
     // "<text> (kod 87)": a text with a system code after it. The number makes the whole text one nobody listed, so it was shown in
     // Turkish in every language (issue 23, a user of the English interface, with a picture: "Listeleme hatası (kod 87)").
     if let Some((head, code)) = coded(s) {
-        return format!("{} ({} {code})", lookup(head).unwrap_or(head), lookup("kod").unwrap_or("code"));
+        return format!("{} ({} {code})", lookup(head).map(linux_adapt).unwrap_or(head), lookup("kod").unwrap_or("code"));
     }
     // "<what>: <why>", each part on its own: an FTP error is "InternetConnect: zaman aşımı", whose first part is a name and whose
     // second is listed (issue 376: the reason stayed Turkish in the English interface)
     if s.contains(": ") {
         let parts: Vec<&str> = s.split(": ").collect();
         if parts.iter().any(|p| lookup(p).is_some()) {
-            return parts.iter().map(|p| lookup(p).unwrap_or(p)).collect::<Vec<_>>().join(": ");
+            return parts.iter().map(|p| lookup(p).map(linux_adapt).unwrap_or(p)).collect::<Vec<_>>().join(": ");
         }
     }
     s.to_string()

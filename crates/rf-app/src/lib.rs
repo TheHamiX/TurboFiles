@@ -307,6 +307,13 @@ pub(crate) enum DialogReg {
 /// together, as at an update, deleted each other's copy), and a registration of ours whose DLL is gone, with no copy to point it at
 /// instead, is removed. Returns whether the registration changed.
 pub(crate) fn dialog_registration(mode: DialogReg) -> anyhow::Result<bool> {
+    #[cfg(not(windows))]
+    {
+        let _ = mode;
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    {
     use rf_win::dialog_reg as reg;
     let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or_else(|| anyhow::anyhow!("no LOCALAPPDATA"))?).join("rustyfiles").join("dialog");
     // nothing of ours registered and no copies kept: nothing to follow, and no folder is made (issue 657: the portable copy made
@@ -334,6 +341,7 @@ pub(crate) fn dialog_registration(mode: DialogReg) -> anyhow::Result<bool> {
     keep.extend(dll.as_deref().and_then(|d| std::path::Path::new(d).parent().map(PathBuf::from)));
     delete_old_copies(&root, &keep);
     Ok(changed)
+    }
 }
 
 /// Deletes the copies under `root` except those in `keep` (one registered now: another build may have just registered it). A copy
