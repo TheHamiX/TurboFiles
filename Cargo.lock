@@ -9658,6 +9658,8 @@ dependencies = [
  "rf-archive",
  "rf-core",
  "rf-linux",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

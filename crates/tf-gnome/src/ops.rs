@@ -272,6 +272,7 @@ fn list_archive_level(archive: &Path, inner: &str) -> anyhow::Result<Vec<EntryDa
             format!("{prefix}{dir_name}")
         };
         out.push(EntryData {
+            icon_name: icon_for_entry(true, &dir_name, "").to_string(),
             name: dir_name,
             path: archive.to_path_buf(),
             is_dir: true,
@@ -279,7 +280,6 @@ fn list_archive_level(archive: &Path, inner: &str) -> anyhow::Result<Vec<EntryDa
             is_hidden: false,
             size: 0,
             modified_ms: mtime,
-            icon_name: "folder-symbolic".to_string(),
             size_text: "—".to_string(),
             date_text: format_date(mtime),
             type_text: "Folder".to_string(),
@@ -413,6 +413,55 @@ pub fn spawn_extract_archive(archive: PathBuf, dest_dir: PathBuf, tx: mpsc::Send
                 let _ = tx.send(OpMsg::Done {
                     ok: false,
                     message: format!("Extraction failed: {e:#}"),
+                });
+            }
+        }
+    });
+}
+
+pub fn spawn_compress_archive(
+    sources: Vec<PathBuf>,
+    dest_archive: PathBuf,
+    format: rf_archive::Format,
+    level: u32,
+    tx: mpsc::Sender<OpMsg>,
+) {
+    std::thread::spawn(move || {
+        let tx_prog = tx.clone();
+        let res = rf_archive::compress(
+            &sources,
+            &dest_archive,
+            format,
+            level,
+            &mut |p| {
+                let frac = if p.total_bytes > 0 {
+                    (p.done_bytes as f64 / p.total_bytes as f64).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let _ = tx_prog.send(OpMsg::Progress {
+                    fraction: frac,
+                    label: format!("Compressing: {}", p.current),
+                });
+            },
+            &|| false,
+        );
+        match res {
+            Ok(stats) => {
+                let name = stats
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "archive".into());
+                let _ = tx.send(OpMsg::Done {
+                    ok: true,
+                    message: format!("Created {name} ({})", format_size(stats.archive_bytes)),
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(OpMsg::Done {
+                    ok: false,
+                    message: format!("Compression failed: {e:#}"),
                 });
             }
         }

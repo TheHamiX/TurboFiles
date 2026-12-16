@@ -1,0 +1,88 @@
+.pane-box {
+    transition: box-shadow 150ms ease;
+}
+
+.pane-active {
+    box-shadow: inset 0 2px 0 0 @accent_bg_color;
+}
+
+.crumb-bar button {
+    border-radius: 8px;
+    padding: 4px 10px;
+    min-height: 28px;
+}
+
+.crumb-current {
+    font-weight: 700;
+    background-color: alpha(@accent_bg_color, 0.14);
+    color: @accent_color;
+}
+
+.grid-tile {
+    border-radius: 12px;
+    padding: 8px;
+    transition: background-color 120ms ease;
+}
+
+.grid-tile:hover {
+    background-color: alpha(currentColor, 0.05);
+}
+
+.thumb-image {
+    border-radius: 8px;
+}
+
+.type-pill {
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 0.82em;
+    background-color: alpha(currentColor, 0.08);
+}
+
+.inspector-pane {
+    border-left: 1px solid @borders;
+    background-color: alpha(@card_bg_color, 0.45);
+}
+
+.inspector-preview-box {
+    border-radius: 12px;
+    background-color: alpha(@card_bg_color, 0.8);
+    border: 1px solid alpha(@borders, 0.65);
+    padding: 10px;
+}
+
+.code-preview {
+    font-family: monospace;
+    font-size: 0.86em;
+    border-radius: 8px;
+    padding: 10px;
+    background-color: alpha(currentColor, 0.04);
+}
+
+.hash-box {
+    font-family: monospace;
+    font-size: 0.82em;
+}
+
+.status-strip {
+    background-color: alpha(@card_bg_color, 0.35);
+}
+
+.perf-pill {
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 0.82em;
+    font-weight: 600;
+    background-color: alpha(@accent_bg_color, 0.14);
+    color: @accent_color;
+}
+
+.bulk-changed {
+    color: @accent_color;
+    font-weight: 600;
+}
+
+.bulk-error {
+    color: @error_color;
+    font-weight: 600;
+}

@@ -169,17 +169,19 @@ cargo test --profile fast -p rf-linux --test turbo_bench -- --ignored --nocaptur
 
 ---
 
-## RusFiles (Native GTK4 + Libadwaita Edition)
+## RusFiles v2.0 (Native GTK4 + Libadwaita Edition)
 
-In addition to the GPUI frontend (`TurboFiles`), this repository includes **RusFiles** ([`crates/tf-gnome`](crates/tf-gnome)) — a **3.6 MB** pure-GNOME / Fedora Workstation redesign written in **Rust + GTK4 + Libadwaita**, directly powered by `rf-linux` and `rf-archive`:
+In addition to the GPUI frontend (`TurboFiles`), this repository includes **RusFiles** ([`crates/tf-gnome`](crates/tf-gnome)) — a **5.6 MB** pure-GNOME / Fedora Workstation redesign written in **Rust + GTK4 + Libadwaita**, directly powered by `rf-linux` and `rf-archive`:
 
-- **100% Native GNOME Look & Feel:** `adw::NavigationSplitView` sidebar (Places + live devices/mounts with usage bars), `adw::HeaderBar`, `adw::TabBar` + `adw::TabView`, breadcrumb Pathbar (`Ctrl+L`), virtualized List & Grid views, and native `adw::PreferencesDialog` Properties with interactive POSIX `chmod` permissions.
-- **Beyond Stock Nautilus:** Dual-pane **Split View (`F3`)**, browsing & smart-extracting **ZIP / 7z / TAR / RAR** archives as folders, parallel `getdents64` search (`Ctrl+F`), `FICLONE` / `copy_file_range` / `openat` transfers, and real-time ms folder scan timing.
+- **Modern GNOME 46+ UI & Persistent Customization:** `adw::NavigationSplitView` sidebar (**Places**, persistent **Bookmarks** `Ctrl+D`, and live **Devices & Mounts** storage bars), **System / Light / Dark** appearance switcher, full-color Adwaita desktop icons, natural human filename sorting (`file2` < `file10`), clickable sortable column headers (`Name`, `Type`, `Size`, `Modified`), rounded grid cards with **live icon zoom** (`Ctrl++` / `Ctrl+-` / `Ctrl+0`), active split-pane accent indicator (`F3`), and `~/.config/turbofiles/rusfiles.json` state persistence.
+- **Async Thumbnails, Quick Look & Live Inspector:** Multi-threaded off-thread image thumbnail cache (`4` worker threads, bounded LRU), instant **`Space` Quick Look** preview dialog (images, monospace code/text, archives, folder sizes), and toggleable **`F4` Live Inspector** sidebar with recursive folder size calculation (`rf_linux::foldersize`) and one-click **SHA-256 / MD5 / CRC32** checksum verification.
+- **Power Tools Beyond Stock Nautilus:** **Compress to Archive…** (`.zip`, `.tar.zst`, `.tar.gz`, `.7z`, `.tar`), **Bulk Rename…** (`Ctrl+M` / multi-select `F2` with Find/Replace, Prefix/Suffix, numbering, case modes & live preview), **Disk Usage Analyzer** (`LevelBar` subfolder breakdown), **Instant Quick Filter** (`Ctrl+I`), **Parallel `getdents64` Search** (`Ctrl+F`), **New Empty File** (`Ctrl+Alt+N`), **Duplicate** (`Ctrl+Shift+D`), **Copy Path** (`Ctrl+Shift+C`), **Undo** (`Ctrl+Z`), interactive POSIX `chmod` Properties, and **Keyboard Shortcuts (`F1` / `Ctrl+?`)**.
 
 ### Build & Install RusFiles (Fedora 45+)
 
 ```bash
 sudo dnf install -y gtk4-devel libadwaita-devel
+cargo test -p tf-gnome
 cargo build --release -p tf-gnome --bin rusfiles
 install -m 0755 target/release/rusfiles ~/.local/bin/rusfiles
 install -m 0644 packaging/linux/io.github.thehamix.RusFiles.desktop ~/.local/share/applications/

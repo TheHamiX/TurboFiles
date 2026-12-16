@@ -2,6 +2,7 @@
 // Copyright (C) 2026 TheHamiX <https://github.com/TheHamiX/TurboFiles>
 
 use std::cell::{Cell, RefCell};
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,8 +16,13 @@ use adw::{gdk, gio, glib, gtk};
 use rf_linux::fileops::Transfer;
 
 use crate::dialogs;
-use crate::model::{EntryData, FileItem, SortKey, format_size, sort_entries};
+use crate::inspector;
+use crate::model::{
+    EntryData, FileItem, SortKey, format_size, is_previewable_image, natural_cmp, sort_entries,
+};
 use crate::ops::{self, ClipboardState, ListMsg, Location, OpMsg};
+use crate::settings::DEFAULT_ICON_SIZE;
+use crate::thumbs::ThumbCache;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewMode {
@@ -24,10 +30,19 @@ pub enum ViewMode {
     Grid,
 }
 
+#[derive(Clone, Debug)]
+enum UndoAction {
+    Rename { current: PathBuf, original_name: String },
+    Created(Vec<PathBuf>),
+    Trashed(Vec<PathBuf>),
+}
+
 pub struct PaneCallbacks {
     pub on_location_changed: Box<dyn Fn(&Location)>,
     pub on_open_new_tab: Box<dyn Fn(Location)>,
     pub on_focus: Box<dyn Fn()>,
+    pub on_selection_changed: Box<dyn Fn(Option<EntryData>, usize, u64)>,
+    pub on_bookmark_dir: Box<dyn Fn(PathBuf)>,
 }
 
 struct Inner {
@@ -35,6 +50,7 @@ struct Inner {
     history: Vec<Location>,
     history_idx: usize,
     entries: Vec<EntryData>,
+    filter_text: String,
     sort_key: SortKey,
     sort_desc: bool,
     show_hidden: bool,
@@ -58,8 +74,11 @@ pub struct FilePane {
     path_stack: gtk::Stack,
     pub search_bar: gtk::SearchBar,
     search_entry: gtk::SearchEntry,
+    filter_bar: gtk::SearchBar,
+    filter_entry: gtk::SearchEntry,
     banner: adw::Banner,
     status_label: gtk::Label,
+    perf_badge: gtk::Label,
     progress_bar: gtk::ProgressBar,
     empty_status: adw::StatusPage,
     clipboard: ClipboardState,
@@ -67,12 +86,17 @@ pub struct FilePane {
     toast_overlay: adw::ToastOverlay,
     callbacks: Rc<PaneCallbacks>,
     suppress_search: Rc<Cell<bool>>,
+    suppress_sort: Rc<Cell<bool>>,
+    grid_icon_size: Rc<Cell<i32>>,
+    undo_stack: Rc<RefCell<Vec<UndoAction>>>,
 }
 
 impl FilePane {
     pub fn new(
         initial: Location,
         clipboard: ClipboardState,
+        thumbs: ThumbCache,
+        initial_icon_size: i32,
         window: adw::ApplicationWindow,
         toast_overlay: adw::ToastOverlay,
         callbacks: PaneCallbacks,
@@ -82,6 +106,7 @@ impl FilePane {
             .hexpand(true)
             .vexpand(true)
             .build();
+        root.add_css_class("pane-box");
 
         // Top location bar (Breadcrumbs <-> Path Entry)
         let path_stack = gtk::Stack::builder()
@@ -97,10 +122,10 @@ impl FilePane {
             .build();
         let breadcrumb_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .spacing(2)
+            .spacing(4)
             .valign(gtk::Align::Center)
             .build();
-        breadcrumb_box.add_css_class("linked");
+        breadcrumb_box.add_css_class("crumb-bar");
         crumbs_scroll.set_child(Some(&breadcrumb_box));
 
         let crumbs_row = gtk::Box::builder()
@@ -144,10 +169,10 @@ impl FilePane {
 
         let top_sep = gtk::Separator::new(gtk::Orientation::Horizontal);
 
-        // Search bar
+        // Recursive parallel search bar (Ctrl+F)
         let search_entry = gtk::SearchEntry::builder()
             .hexpand(true)
-            .placeholder_text("Parallel Turbo Search in current folder…")
+            .placeholder_text("Parallel Turbo Search across subfolders… (Esc to close)")
             .build();
         let search_bar = gtk::SearchBar::builder()
             .child(&search_entry)
@@ -155,21 +180,35 @@ impl FilePane {
             .build();
         search_bar.connect_entry(&search_entry);
 
+        // Instant in-memory filter bar (Ctrl+I)
+        let filter_entry = gtk::SearchEntry::builder()
+            .hexpand(true)
+            .placeholder_text("Quick filter items in this view… (Ctrl+I)")
+            .build();
+        let filter_bar = gtk::SearchBar::builder()
+            .child(&filter_entry)
+            .show_close_button(true)
+            .build();
+        filter_bar.connect_entry(&filter_entry);
+
         // Context banner (Trash / Archive actions)
         let banner = adw::Banner::builder().revealed(false).build();
 
-        // Model & Virtualized Views
+        // Model & Virtualized Views (SortListModel powers clickable ColumnView headers + syncs GridView)
         let store = gio::ListStore::new::<FileItem>();
-        let selection = gtk::MultiSelection::new(Some(store.clone()));
+        let sort_model = gtk::SortListModel::new(Some(store.clone()), None::<gtk::Sorter>);
+        let selection = gtk::MultiSelection::new(Some(sort_model.clone()));
+        let grid_icon_size = Rc::new(Cell::new(initial_icon_size.clamp(48, 144)));
 
-        let column_view = build_column_view(&selection);
+        let (column_view, col_map) = build_column_view(&selection, thumbs.clone());
+        sort_model.set_sorter(column_view.sorter().as_ref());
         let list_scroll = gtk::ScrolledWindow::builder()
             .hexpand(true)
             .vexpand(true)
             .child(&column_view)
             .build();
 
-        let grid_view = build_grid_view(&selection);
+        let grid_view = build_grid_view(&selection, thumbs.clone(), grid_icon_size.clone());
         let grid_scroll = gtk::ScrolledWindow::builder()
             .hexpand(true)
             .vexpand(true)
@@ -193,12 +232,14 @@ impl FilePane {
         // Status Bar
         let status_bar = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .spacing(12)
+            .spacing(10)
             .margin_start(12)
             .margin_end(12)
-            .margin_top(4)
-            .margin_bottom(4)
+            .margin_top(5)
+            .margin_bottom(5)
             .build();
+        status_bar.add_css_class("status-strip");
+
         let status_label = gtk::Label::builder()
             .xalign(0.0)
             .hexpand(true)
@@ -206,17 +247,28 @@ impl FilePane {
             .build();
         status_label.add_css_class("dim-label");
         status_label.add_css_class("caption");
+
+        let perf_badge = gtk::Label::builder()
+            .label("")
+            .visible(false)
+            .valign(gtk::Align::Center)
+            .build();
+        perf_badge.add_css_class("perf-pill");
+        perf_badge.add_css_class("numeric");
+
         let progress_bar = gtk::ProgressBar::builder()
             .visible(false)
             .valign(gtk::Align::Center)
-            .width_request(180)
+            .width_request(160)
             .build();
         status_bar.append(&status_label);
         status_bar.append(&progress_bar);
+        status_bar.append(&perf_badge);
 
         root.append(&path_stack);
         root.append(&top_sep);
         root.append(&search_bar);
+        root.append(&filter_bar);
         root.append(&banner);
         root.append(&view_stack);
         root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
@@ -227,6 +279,7 @@ impl FilePane {
             history: vec![initial.clone()],
             history_idx: 0,
             entries: Vec::new(),
+            filter_text: String::new(),
             sort_key: SortKey::Name,
             sort_desc: false,
             show_hidden: false,
@@ -249,8 +302,11 @@ impl FilePane {
             path_stack,
             search_bar,
             search_entry,
+            filter_bar,
+            filter_entry,
             banner,
             status_label,
+            perf_badge,
             progress_bar,
             empty_status,
             clipboard,
@@ -258,14 +314,22 @@ impl FilePane {
             toast_overlay,
             callbacks: Rc::new(callbacks),
             suppress_search: Rc::new(Cell::new(false)),
+            suppress_sort: Rc::new(Cell::new(false)),
+            grid_icon_size,
+            undo_stack: Rc::new(RefCell::new(Vec::new())),
         };
 
-        pane.wire_events(edit_path_btn, cancel_path_btn);
+        pane.wire_events(edit_path_btn, cancel_path_btn, col_map);
         pane.navigate_internal(initial, false);
         pane
     }
 
-    fn wire_events(&self, edit_path_btn: gtk::Button, cancel_path_btn: gtk::Button) {
+    fn wire_events(
+        &self,
+        edit_path_btn: gtk::Button,
+        cancel_path_btn: gtk::Button,
+        _col_map: Vec<(gtk::ColumnViewColumn, SortKey)>,
+    ) {
         // Focus tracking for dual-pane support
         let click_focus = gtk::GestureClick::builder().button(0).build();
         click_focus.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -338,6 +402,16 @@ impl FilePane {
             }
         });
 
+        // Instant in-memory filter
+        let pane_filter = self.clone();
+        self.filter_entry.connect_search_changed(move |fe| {
+            let text = fe.text().trim().to_lowercase();
+            pane_filter.inner.borrow_mut().filter_text = text;
+            pane_filter.rebuild_store_from_entries();
+            pane_filter.apply_visible_view();
+            pane_filter.update_status_label();
+        });
+
         // Activation (double-click / Enter) on List and Grid views
         let pane_col = self.clone();
         self.column_view.connect_activate(move |_, pos| {
@@ -348,10 +422,14 @@ impl FilePane {
             pane_grid.activate_at(pos);
         });
 
-        // Selection status update
+        // Selection status & inspector update
         let pane_sel = self.clone();
         self.selection.connect_selection_changed(move |_, _, _| {
             pane_sel.update_status_label();
+            let sel = pane_sel.selected_entries();
+            let first = sel.first().cloned();
+            let bytes: u64 = sel.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
+            (pane_sel.callbacks.on_selection_changed)(first, sel.len(), bytes);
         });
 
         // Banner click action (Empty Trash or Extract Archive)
@@ -365,7 +443,6 @@ impl FilePane {
             }
         });
 
-        // Context Menu (Right click) + SimpleActionGroup
         self.setup_context_menu();
     }
 
@@ -381,11 +458,14 @@ impl FilePane {
         let p = self.clone();
         add_act("open", Box::new(move || p.open_first_selected()));
         let p = self.clone();
+        add_act("quick_look", Box::new(move || p.quick_look()));
+        let p = self.clone();
         add_act("new_tab", Box::new(move || {
-            if let Some(item) = p.selected_entries().into_iter().next() {
-                if item.is_dir && item.archive_inner.is_none() && item.trash_key.is_none() {
-                    (p.callbacks.on_open_new_tab)(Location::Dir(item.path));
-                }
+            if let Some(item) = p.selected_entries().into_iter().next()
+                && item.is_dir
+                && !item.is_virtual()
+            {
+                (p.callbacks.on_open_new_tab)(Location::Dir(item.path));
             }
         }));
         let p = self.clone();
@@ -398,17 +478,31 @@ impl FilePane {
             }
         }));
         let p = self.clone();
+        add_act("compress", Box::new(move || p.prompt_compress()));
+        let p = self.clone();
         add_act("cut", Box::new(move || p.cut_selected()));
         let p = self.clone();
         add_act("copy", Box::new(move || p.copy_selected()));
         let p = self.clone();
+        add_act("copy_path", Box::new(move || p.copy_path_to_clipboard()));
+        let p = self.clone();
         add_act("paste", Box::new(move || p.paste_here()));
+        let p = self.clone();
+        add_act("duplicate", Box::new(move || p.duplicate_selected()));
         let p = self.clone();
         add_act("rename", Box::new(move || p.prompt_rename()));
         let p = self.clone();
+        add_act("bulk_rename", Box::new(move || p.prompt_bulk_rename()));
+        let p = self.clone();
         add_act("new_folder", Box::new(move || p.prompt_new_folder()));
         let p = self.clone();
+        add_act("new_file", Box::new(move || p.prompt_new_file()));
+        let p = self.clone();
         add_act("symlink", Box::new(move || p.create_symlinks()));
+        let p = self.clone();
+        add_act("bookmark", Box::new(move || p.bookmark_current_or_selected()));
+        let p = self.clone();
+        add_act("disk_usage", Box::new(move || p.open_disk_usage()));
         let p = self.clone();
         add_act("terminal", Box::new(move || p.open_terminal()));
         let p = self.clone();
@@ -427,9 +521,11 @@ impl FilePane {
             let sel = pane.selected_entries();
             let has_sel = !sel.is_empty();
             let single = sel.len() == 1;
+            let multi = sel.len() >= 2;
             let in_trash = matches!(loc, Location::Trash);
             let in_dir = matches!(loc, Location::Dir(_));
-            let single_dir = single && sel[0].is_dir && sel[0].trash_key.is_none() && sel[0].archive_inner.is_none();
+            let in_archive = matches!(loc, Location::Archive { .. });
+            let single_dir = single && sel[0].is_dir && !sel[0].is_virtual();
             let single_archive = single && !sel[0].is_dir && rf_archive::is_supported(&sel[0].path);
             let can_paste = in_dir && pane.clipboard.borrow().is_some();
 
@@ -439,19 +535,27 @@ impl FilePane {
                 }
             };
             set_en("open", single && !in_trash);
+            set_en("quick_look", single);
             set_en("new_tab", single_dir);
             set_en("extract", single_archive && in_dir);
+            set_en("compress", has_sel && in_dir);
             set_en("cut", has_sel && in_dir);
-            set_en("copy", has_sel && !in_trash && !matches!(loc, Location::Archive { .. }));
+            set_en("copy", has_sel && !in_trash && !in_archive);
+            set_en("copy_path", (has_sel || in_dir) && !in_trash);
             set_en("paste", can_paste);
+            set_en("duplicate", has_sel && in_dir);
             set_en("rename", single && in_dir);
+            set_en("bulk_rename", multi && in_dir);
             set_en("new_folder", in_dir);
+            set_en("new_file", in_dir);
             set_en("symlink", has_sel && in_dir);
+            set_en("bookmark", in_dir || single_dir);
+            set_en("disk_usage", in_dir || single_dir);
             set_en("terminal", in_dir || single_dir);
-            set_en("trash", has_sel && !in_trash && !matches!(loc, Location::Archive { .. }));
-            set_en("delete", has_sel && !matches!(loc, Location::Archive { .. }));
+            set_en("trash", has_sel && !in_trash && !in_archive);
+            set_en("delete", has_sel && !in_archive);
             set_en("restore", has_sel && in_trash);
-            set_en("properties", single && !in_trash && !matches!(loc, Location::Archive { .. }));
+            set_en("properties", (single || in_dir) && !in_trash && !in_archive);
 
             let menu = gio::Menu::new();
             if in_trash {
@@ -463,6 +567,7 @@ impl FilePane {
                 if single {
                     let s1 = gio::Menu::new();
                     s1.append(Some("Open"), Some("pane.open"));
+                    s1.append(Some("Quick Look (Space)"), Some("pane.quick_look"));
                     if single_dir {
                         s1.append(Some("Open in New Tab"), Some("pane.new_tab"));
                     }
@@ -476,9 +581,13 @@ impl FilePane {
                 if has_sel {
                     s2.append(Some("Cut"), Some("pane.cut"));
                     s2.append(Some("Copy"), Some("pane.copy"));
+                    s2.append(Some("Duplicate"), Some("pane.duplicate"));
                 }
                 if in_dir {
                     s2.append(Some("Paste"), Some("pane.paste"));
+                }
+                if has_sel || in_dir {
+                    s2.append(Some("Copy Path"), Some("pane.copy_path"));
                 }
                 if s2.n_items() > 0 {
                     menu.append_section(None, &s2);
@@ -487,23 +596,33 @@ impl FilePane {
                 if in_dir {
                     let s3 = gio::Menu::new();
                     s3.append(Some("New Folder…"), Some("pane.new_folder"));
+                    s3.append(Some("New Empty File…"), Some("pane.new_file"));
                     if single {
                         s3.append(Some("Rename…"), Some("pane.rename"));
                     }
+                    if multi {
+                        s3.append(Some("Bulk Rename…"), Some("pane.bulk_rename"));
+                    }
                     if has_sel {
+                        s3.append(Some("Compress to Archive…"), Some("pane.compress"));
                         s3.append(Some("Create Symbolic Link"), Some("pane.symlink"));
                     }
-                    s3.append(Some("Open in Terminal"), Some("pane.terminal"));
                     menu.append_section(None, &s3);
+
+                    let s_tools = gio::Menu::new();
+                    s_tools.append(Some("Bookmark Folder"), Some("pane.bookmark"));
+                    s_tools.append(Some("Analyze Disk Usage…"), Some("pane.disk_usage"));
+                    s_tools.append(Some("Open in Terminal"), Some("pane.terminal"));
+                    menu.append_section(None, &s_tools);
                 }
 
-                if has_sel && !matches!(loc, Location::Archive { .. }) {
+                if has_sel && !in_archive {
                     let s4 = gio::Menu::new();
                     s4.append(Some("Move to Trash"), Some("pane.trash"));
                     s4.append(Some("Delete Permanently"), Some("pane.delete"));
                     menu.append_section(None, &s4);
                 }
-                if single && !matches!(loc, Location::Archive { .. }) {
+                if (single || in_dir) && !in_archive {
                     let s5 = gio::Menu::new();
                     s5.append(Some("Properties"), Some("pane.properties"));
                     menu.append_section(None, &s5);
@@ -520,7 +639,10 @@ impl FilePane {
             popover.popup();
         });
 
-        for view_widget in [self.column_view.clone().upcast::<gtk::Widget>(), self.grid_view.clone().upcast::<gtk::Widget>()] {
+        for view_widget in [
+            self.column_view.clone().upcast::<gtk::Widget>(),
+            self.grid_view.clone().upcast::<gtk::Widget>(),
+        ] {
             let gesture = gtk::GestureClick::builder().button(3).build();
             let pane_ref = self.clone();
             let widget_ref = view_widget.clone();
@@ -530,6 +652,14 @@ impl FilePane {
                 builder(&pane_ref, x, y, &widget_ref);
             });
             view_widget.add_controller(gesture);
+        }
+    }
+
+    pub fn set_active_visual(&self, active: bool) {
+        if active {
+            self.root.add_css_class("pane-active");
+        } else {
+            self.root.remove_css_class("pane-active");
         }
     }
 
@@ -546,6 +676,10 @@ impl FilePane {
         st.history_idx + 1 < st.history.len()
     }
 
+    pub fn show_hidden(&self) -> bool {
+        self.inner.borrow().show_hidden
+    }
+
     pub fn navigate(&self, loc: Location) {
         let push = {
             let st = self.inner.borrow();
@@ -559,6 +693,10 @@ impl FilePane {
             self.search_bar.set_search_mode(false);
             self.suppress_search.set(false);
         }
+        if !self.filter_entry.text().is_empty() {
+            self.filter_entry.set_text("");
+        }
+        self.filter_bar.set_search_mode(false);
         self.navigate_internal(loc, push);
     }
 
@@ -587,8 +725,10 @@ impl FilePane {
         self.update_banner(&loc);
         self.path_entry.set_text(&loc.address_text());
         self.status_label.set_text("Loading…");
+        self.perf_badge.set_visible(false);
         self.apply_visible_view();
         (self.callbacks.on_location_changed)(&loc);
+        (self.callbacks.on_selection_changed)(None, 0, 0);
 
         let (tx, rx) = mpsc::channel();
         ops::spawn_load_location(loc, gen_id, show_hidden, cancel, tx);
@@ -612,9 +752,17 @@ impl FilePane {
             }
 
             if !new_items.is_empty() {
-                let objects: Vec<FileItem> = new_items.iter().cloned().map(FileItem::new).collect();
+                let filter = pane.inner.borrow().filter_text.clone();
+                let objects: Vec<FileItem> = new_items
+                    .iter()
+                    .filter(|e| filter.is_empty() || e.name.to_lowercase().contains(&filter))
+                    .cloned()
+                    .map(FileItem::new)
+                    .collect();
                 pane.inner.borrow_mut().entries.extend(new_items);
-                pane.store.extend_from_slice(&objects);
+                if !objects.is_empty() {
+                    pane.store.extend_from_slice(&objects);
+                }
                 pane.apply_visible_view();
                 pane.update_status_label();
             }
@@ -642,26 +790,37 @@ impl FilePane {
     fn rebuild_store_from_entries(&self) {
         let objects: Vec<FileItem> = {
             let st = self.inner.borrow();
-            st.entries.iter().cloned().map(FileItem::new).collect()
+            let filter = st.filter_text.as_str();
+            st.entries
+                .iter()
+                .filter(|e| filter.is_empty() || e.name.to_lowercase().contains(filter))
+                .cloned()
+                .map(FileItem::new)
+                .collect()
         };
         self.store.splice(0, self.store.n_items(), &objects);
     }
 
     fn apply_visible_view(&self) {
         if self.store.n_items() == 0 && self.inner.borrow().last_elapsed_ms.is_some() {
-            let loc = self.inner.borrow().location.clone();
-            match loc {
-                Location::Trash => {
-                    self.empty_status.set_icon_name(Some("user-trash-symbolic"));
-                    self.empty_status.set_title("Trash is Empty");
-                }
-                Location::Search { .. } => {
-                    self.empty_status.set_icon_name(Some("system-search-symbolic"));
-                    self.empty_status.set_title("No Results Found");
-                }
-                _ => {
-                    self.empty_status.set_icon_name(Some("folder-symbolic"));
-                    self.empty_status.set_title("Folder is Empty");
+            let st = self.inner.borrow();
+            if !st.filter_text.is_empty() {
+                self.empty_status.set_icon_name(Some("edit-find-symbolic"));
+                self.empty_status.set_title("No Matching Items");
+            } else {
+                match &st.location {
+                    Location::Trash => {
+                        self.empty_status.set_icon_name(Some("user-trash-symbolic"));
+                        self.empty_status.set_title("Trash is Empty");
+                    }
+                    Location::Search { .. } => {
+                        self.empty_status.set_icon_name(Some("system-search-symbolic"));
+                        self.empty_status.set_title("No Results Found");
+                    }
+                    _ => {
+                        self.empty_status.set_icon_name(Some("folder-symbolic"));
+                        self.empty_status.set_title("Folder is Empty");
+                    }
                 }
             }
             self.view_stack.set_visible_child_name("empty");
@@ -694,12 +853,15 @@ impl FilePane {
                 crumbs.reverse();
                 let total = crumbs.len();
                 for (i, (label, target)) in crumbs.into_iter().enumerate() {
+                    if i > 0 {
+                        let sep = gtk::Label::builder().label("/").build();
+                        sep.add_css_class("dim-label");
+                        self.breadcrumb_box.append(&sep);
+                    }
                     let btn = gtk::Button::builder().label(&label).build();
+                    btn.add_css_class("flat");
                     if i + 1 == total {
-                        btn.add_css_class("flat");
-                        btn.add_css_class("heading");
-                    } else {
-                        btn.add_css_class("flat");
+                        btn.add_css_class("crumb-current");
                     }
                     let pane = self.clone();
                     btn.connect_clicked(move |_| {
@@ -731,6 +893,9 @@ impl FilePane {
                             acc.push('/');
                         }
                         acc.push_str(part);
+                        let sep = gtk::Label::builder().label("/").build();
+                        sep.add_css_class("dim-label");
+                        self.breadcrumb_box.append(&sep);
                         let part_btn = gtk::Button::builder().label(part).build();
                         part_btn.add_css_class("flat");
                         let pane = self.clone();
@@ -772,20 +937,38 @@ impl FilePane {
     }
 
     fn update_status_label(&self) {
-        let total = self.store.n_items();
+        let shown = self.store.n_items();
+        let st = self.inner.borrow();
+        let total_all = st.entries.len();
+        let elapsed = st.last_elapsed_ms;
+        let filtering = !st.filter_text.is_empty();
+        drop(st);
+
+        match elapsed {
+            Some(ms) if ms < 10.0 => {
+                self.perf_badge.set_text(&format!("{ms:.1} ms"));
+                self.perf_badge.set_visible(true);
+            }
+            Some(ms) => {
+                self.perf_badge.set_text(&format!("{ms:.0} ms"));
+                self.perf_badge.set_visible(true);
+            }
+            None => self.perf_badge.set_visible(false),
+        }
+
         let sel = self.selected_entries();
-        let elapsed = self.inner.borrow().last_elapsed_ms;
-        let timing = match elapsed {
-            Some(ms) if ms < 10.0 => format!(" · {ms:.1} ms"),
-            Some(ms) => format!(" · {ms:.0} ms"),
-            None => " · scanning…".to_string(),
+        let count_str = if filtering {
+            format!("{shown} of {total_all} items")
+        } else {
+            format!("{shown} items")
         };
+
         if sel.is_empty() {
-            self.status_label.set_text(&format!("{total} items{timing}"));
+            self.status_label.set_text(&count_str);
         } else {
             let bytes: u64 = sel.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
             let size_part = if bytes > 0 { format!(" ({})", format_size(bytes)) } else { String::new() };
-            self.status_label.set_text(&format!("{} selected{size_part} · {total} items{timing}", sel.len()));
+            self.status_label.set_text(&format!("{} selected{size_part} · {count_str}", sel.len()));
         }
     }
 
@@ -841,6 +1024,11 @@ impl FilePane {
         self.navigate_internal(loc, false);
     }
 
+    pub fn set_show_hidden(&self, show: bool) {
+        self.inner.borrow_mut().show_hidden = show;
+        self.refresh();
+    }
+
     pub fn toggle_hidden(&self) {
         let next = {
             let mut st = self.inner.borrow_mut();
@@ -857,7 +1045,31 @@ impl FilePane {
         self.apply_visible_view();
     }
 
+    pub fn set_grid_icon_size(&self, px: i32) {
+        let clamped = px.clamp(48, 144);
+        if self.grid_icon_size.get() == clamped {
+            return;
+        }
+        self.grid_icon_size.set(clamped);
+        self.rebuild_store_from_entries();
+        self.toast_overlay.add_toast(adw::Toast::new(&format!("Icon size: {clamped} px")));
+    }
+
+    pub fn grid_icon_size(&self) -> i32 {
+        self.grid_icon_size.get()
+    }
+
     pub fn set_sort(&self, key: SortKey, desc: bool) {
+        self.suppress_sort.set(true);
+        self.apply_sort_no_header(key, desc);
+        if let Some(col) = self.column_for_key(key) {
+            let order = if desc { gtk::SortType::Descending } else { gtk::SortType::Ascending };
+            self.column_view.sort_by_column(Some(&col), order);
+        }
+        self.suppress_sort.set(false);
+    }
+
+    fn apply_sort_no_header(&self, key: SortKey, desc: bool) {
         {
             let mut st = self.inner.borrow_mut();
             st.sort_key = key;
@@ -865,6 +1077,16 @@ impl FilePane {
             sort_entries(&mut st.entries, key, desc);
         }
         self.rebuild_store_from_entries();
+    }
+
+    fn column_for_key(&self, key: SortKey) -> Option<gtk::ColumnViewColumn> {
+        let idx = match key {
+            SortKey::Name => 0,
+            SortKey::Type => 1,
+            SortKey::Size => 2,
+            SortKey::Modified => 3,
+        };
+        self.column_view.columns().item(idx).and_then(|o| o.downcast::<gtk::ColumnViewColumn>().ok())
     }
 
     pub fn focus_path_entry(&self) {
@@ -877,9 +1099,25 @@ impl FilePane {
 
     pub fn toggle_search(&self) {
         let active = !self.search_bar.is_search_mode();
+        if active {
+            self.filter_bar.set_search_mode(false);
+        }
         self.search_bar.set_search_mode(active);
         if active {
             self.search_entry.grab_focus();
+        }
+    }
+
+    pub fn toggle_filter(&self) {
+        let active = !self.filter_bar.is_search_mode();
+        if active {
+            self.search_bar.set_search_mode(false);
+        } else {
+            self.filter_entry.set_text("");
+        }
+        self.filter_bar.set_search_mode(active);
+        if active {
+            self.filter_entry.grab_focus();
         }
     }
 
@@ -892,7 +1130,7 @@ impl FilePane {
         let mut out = Vec::with_capacity(n.min(1024));
         if let Some((mut iter, mut pos)) = gtk::BitsetIter::init_first(&bs) {
             loop {
-                if let Some(item) = self.store.item(pos).and_then(|o| o.downcast::<FileItem>().ok()) {
+                if let Some(item) = self.selection.item(pos).and_then(|o| o.downcast::<FileItem>().ok()) {
                     out.push(item.data().clone());
                 }
                 if let Some(next) = iter.next() {
@@ -906,7 +1144,7 @@ impl FilePane {
     }
 
     fn activate_at(&self, pos: u32) {
-        let Some(item) = self.store.item(pos).and_then(|o| o.downcast::<FileItem>().ok()) else {
+        let Some(item) = self.selection.item(pos).and_then(|o| o.downcast::<FileItem>().ok()) else {
             return;
         };
         let data = item.data().clone();
@@ -940,8 +1178,22 @@ impl FilePane {
         }
     }
 
+    pub fn quick_look(&self) {
+        let sel = self.selected_entries();
+        let Some(first) = sel.into_iter().next() else {
+            self.toast_overlay.add_toast(adw::Toast::new("Select an item to preview"));
+            return;
+        };
+        inspector::show_quick_look(&self.window, &first);
+    }
+
     pub fn copy_selected(&self) {
-        let items: Vec<PathBuf> = self.selected_entries().into_iter().filter(|e| e.trash_key.is_none() && e.archive_inner.is_none()).map(|e| e.path).collect();
+        let items: Vec<PathBuf> = self
+            .selected_entries()
+            .into_iter()
+            .filter(|e| !e.is_virtual())
+            .map(|e| e.path)
+            .collect();
         if items.is_empty() {
             return;
         }
@@ -951,13 +1203,40 @@ impl FilePane {
     }
 
     pub fn cut_selected(&self) {
-        let items: Vec<PathBuf> = self.selected_entries().into_iter().filter(|e| e.trash_key.is_none() && e.archive_inner.is_none()).map(|e| e.path).collect();
+        let items: Vec<PathBuf> = self
+            .selected_entries()
+            .into_iter()
+            .filter(|e| !e.is_virtual())
+            .map(|e| e.path)
+            .collect();
         if items.is_empty() {
             return;
         }
         let n = items.len();
         *self.clipboard.borrow_mut() = Some((Transfer::Move, items));
         self.toast_overlay.add_toast(adw::Toast::new(&format!("Cut {n} item(s)")));
+    }
+
+    pub fn copy_path_to_clipboard(&self) {
+        let sel = self.selected_entries();
+        let text = if !sel.is_empty() {
+            sel.into_iter()
+                .filter(|e| e.trash_key.is_none())
+                .map(|e| e.path.display().to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else if let Some(dir) = self.inner.borrow().location.dir_path() {
+            dir.display().to_string()
+        } else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        if let Some(disp) = gdk::Display::default() {
+            disp.clipboard().set_text(&text);
+            self.toast_overlay.add_toast(adw::Toast::new("Copied path(s) to system clipboard"));
+        }
     }
 
     pub fn paste_here(&self) {
@@ -973,6 +1252,24 @@ impl FilePane {
         }
         let (tx, rx) = mpsc::channel();
         ops::spawn_transfer(kind, sources, dest, tx);
+        self.track_background_op(rx);
+    }
+
+    pub fn duplicate_selected(&self) {
+        let Location::Dir(dest) = self.inner.borrow().location.clone() else {
+            return;
+        };
+        let sources: Vec<PathBuf> = self
+            .selected_entries()
+            .into_iter()
+            .filter(|e| !e.is_virtual())
+            .map(|e| e.path)
+            .collect();
+        if sources.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        ops::spawn_transfer(Transfer::Copy, sources, dest, tx);
         self.track_background_op(rx);
     }
 
@@ -1006,7 +1303,12 @@ impl FilePane {
             return;
         }
 
-        let paths: Vec<PathBuf> = self.selected_entries().into_iter().filter(|e| e.archive_inner.is_none()).map(|e| e.path).collect();
+        let paths: Vec<PathBuf> = self
+            .selected_entries()
+            .into_iter()
+            .filter(|e| e.archive_inner.is_none())
+            .map(|e| e.path)
+            .collect();
         if paths.is_empty() {
             return;
         }
@@ -1025,6 +1327,7 @@ impl FilePane {
                 },
             );
         } else {
+            self.undo_stack.borrow_mut().push(UndoAction::Trashed(paths.clone()));
             let (tx, rx) = mpsc::channel();
             ops::spawn_delete(paths, false, tx);
             self.track_background_op(rx);
@@ -1089,26 +1392,104 @@ impl FilePane {
         self.track_background_op(rx);
     }
 
+    pub fn prompt_compress(&self) {
+        let Location::Dir(dest_dir) = self.inner.borrow().location.clone() else {
+            return;
+        };
+        let sel = self.selected_entries();
+        let sources: Vec<PathBuf> = sel
+            .iter()
+            .filter(|e| !e.is_virtual())
+            .map(|e| e.path.clone())
+            .collect();
+        if sources.is_empty() {
+            return;
+        }
+        let stem = if sel.len() == 1 {
+            sel[0]
+                .path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| sel[0].name.clone())
+        } else {
+            dest_dir
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Archive".to_string())
+        };
+        let pane = self.clone();
+        dialogs::show_compress_dialog(&self.window, &stem, dest_dir, sources, move |srcs, archive, fmt, level| {
+            let (tx, rx) = mpsc::channel();
+            ops::spawn_compress_archive(srcs, archive, fmt, level, tx);
+            pane.track_background_op(rx);
+        });
+    }
+
     pub fn prompt_rename(&self) {
         let sel = self.selected_entries();
-        if sel.len() != 1 || sel[0].trash_key.is_some() || sel[0].archive_inner.is_some() {
+        if sel.len() >= 2 {
+            self.prompt_bulk_rename();
+            return;
+        }
+        if sel.len() != 1 || sel[0].is_virtual() {
             return;
         }
         let target = sel[0].path.clone();
         let current_name = sel[0].name.clone();
         let pane = self.clone();
-        dialogs::show_text_prompt(&self.window, "Rename Item", &current_name, "Rename", move |new_name| {
+        let init_name = current_name.clone();
+        dialogs::show_text_prompt(&self.window, "Rename Item", &init_name, "Rename", move |new_name| {
             let (tx, rx) = mpsc::channel();
             let src = target.clone();
+            let orig = current_name.clone();
+            let undo_stack = pane.undo_stack.clone();
             std::thread::spawn(move || {
-                let msg = match rf_linux::fileops::rename(&src, &new_name) {
-                    Ok(_) => OpMsg::Done { ok: true, message: format!("Renamed to {new_name}") },
-                    Err(e) => OpMsg::Done { ok: false, message: format!("Rename failed: {e:#}") },
+                let (ok, message, new_path) = match rf_linux::fileops::rename(&src, &new_name) {
+                    Ok(_) => (true, format!("Renamed to {new_name}"), Some(src.with_file_name(&new_name))),
+                    Err(e) => (false, format!("Rename failed: {e:#}"), None),
                 };
-                let _ = tx.send(msg);
+                let _ = tx.send((ok, message, new_path, orig));
             });
-            pane.track_background_op(rx);
+
+            pane.progress_bar.set_visible(true);
+            let p_ref = pane.clone();
+            glib::timeout_add_local(Duration::from_millis(20), move || {
+                if let Ok((ok, message, new_path, orig_name)) = rx.try_recv() {
+                    p_ref.progress_bar.set_visible(false);
+                    if ok && let Some(np) = new_path {
+                        undo_stack.borrow_mut().push(UndoAction::Rename {
+                            current: np,
+                            original_name: orig_name,
+                        });
+                    }
+                    p_ref.toast_overlay.add_toast(adw::Toast::new(&message));
+                    p_ref.refresh();
+                    glib::ControlFlow::Break
+                } else {
+                    glib::ControlFlow::Continue
+                }
+            });
         });
+    }
+
+    pub fn prompt_bulk_rename(&self) {
+        let sel: Vec<EntryData> = self
+            .selected_entries()
+            .into_iter()
+            .filter(|e| !e.is_virtual())
+            .collect();
+        if sel.len() < 2 {
+            self.toast_overlay.add_toast(adw::Toast::new("Select 2 or more items for Bulk Rename"));
+            return;
+        }
+        let pane = self.clone();
+        dialogs::show_bulk_rename_dialog(
+            &self.window,
+            &self.toast_overlay,
+            sel,
+            Rc::new(move || pane.refresh()),
+        );
     }
 
     pub fn prompt_new_folder(&self) {
@@ -1120,24 +1501,89 @@ impl FilePane {
             let (tx, rx) = mpsc::channel();
             let base = dir.clone();
             std::thread::spawn(move || {
-                let msg = match rf_linux::fileops::new_folder(&base, &name) {
-                    Ok(_) => OpMsg::Done { ok: true, message: format!("Created folder {name}") },
-                    Err(e) => OpMsg::Done { ok: false, message: format!("Create folder failed: {e:#}") },
-                };
-                let _ = tx.send(msg);
+                let res = rf_linux::fileops::new_folder(&base, &name);
+                let _ = tx.send(res.map_err(|e| format!("{e:#}")));
             });
-            pane.track_background_op(rx);
+            let p_ref = pane.clone();
+            let undo_stack = pane.undo_stack.clone();
+            glib::timeout_add_local(Duration::from_millis(16), move || {
+                if let Ok(res) = rx.try_recv() {
+                    match res {
+                        Ok(created) => {
+                            undo_stack.borrow_mut().push(UndoAction::Created(vec![created.clone()]));
+                            let n = created.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                            p_ref.toast_overlay.add_toast(adw::Toast::new(&format!("Created folder {n}")));
+                        }
+                        Err(e) => {
+                            p_ref.toast_overlay.add_toast(adw::Toast::new(&format!("Create folder failed: {e}")));
+                        }
+                    }
+                    p_ref.refresh();
+                    glib::ControlFlow::Break
+                } else {
+                    glib::ControlFlow::Continue
+                }
+            });
+        });
+    }
+
+    pub fn prompt_new_file(&self) {
+        let Location::Dir(dir) = self.inner.borrow().location.clone() else {
+            return;
+        };
+        let pane = self.clone();
+        dialogs::show_text_prompt(&self.window, "New Empty File", "untitled.txt", "Create", move |name| {
+            if name.contains('/') || name == "." || name == ".." {
+                pane.toast_overlay.add_toast(adw::Toast::new("Invalid file name"));
+                return;
+            }
+            let target = dir.join(&name);
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let res = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target)
+                    .map(|_| target)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(res);
+            });
+            let p_ref = pane.clone();
+            let undo_stack = pane.undo_stack.clone();
+            glib::timeout_add_local(Duration::from_millis(16), move || {
+                if let Ok(res) = rx.try_recv() {
+                    match res {
+                        Ok(created) => {
+                            undo_stack.borrow_mut().push(UndoAction::Created(vec![created.clone()]));
+                            let n = created.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                            p_ref.toast_overlay.add_toast(adw::Toast::new(&format!("Created {n}")));
+                        }
+                        Err(e) => {
+                            p_ref.toast_overlay.add_toast(adw::Toast::new(&format!("Create file failed: {e}")));
+                        }
+                    }
+                    p_ref.refresh();
+                    glib::ControlFlow::Break
+                } else {
+                    glib::ControlFlow::Continue
+                }
+            });
         });
     }
 
     fn create_symlinks(&self) {
-        let targets: Vec<PathBuf> = self.selected_entries().into_iter().filter(|e| e.trash_key.is_none() && e.archive_inner.is_none()).map(|e| e.path).collect();
+        let targets: Vec<PathBuf> = self
+            .selected_entries()
+            .into_iter()
+            .filter(|e| !e.is_virtual())
+            .map(|e| e.path)
+            .collect();
         if targets.is_empty() {
             return;
         }
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut made = 0usize;
+            let mut made = Vec::new();
             for target in targets {
                 let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else { continue };
                 let base = format!("Link to {}", name.to_string_lossy());
@@ -1148,20 +1594,102 @@ impl FilePane {
                     n += 1;
                 }
                 if std::os::unix::fs::symlink(&target, &link).is_ok() {
-                    made += 1;
+                    made.push(link);
                 }
             }
-            let _ = tx.send(OpMsg::Done {
-                ok: made > 0,
-                message: format!("Created {made} symbolic link(s)"),
-            });
+            let _ = tx.send(made);
+        });
+        let p_ref = self.clone();
+        let undo_stack = self.undo_stack.clone();
+        glib::timeout_add_local(Duration::from_millis(16), move || {
+            if let Ok(made) = rx.try_recv() {
+                let count = made.len();
+                if count > 0 {
+                    undo_stack.borrow_mut().push(UndoAction::Created(made));
+                }
+                p_ref.toast_overlay.add_toast(adw::Toast::new(&format!("Created {count} symbolic link(s)")));
+                p_ref.refresh();
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+    }
+
+    pub fn undo(&self) {
+        let Some(action) = self.undo_stack.borrow_mut().pop() else {
+            self.toast_overlay.add_toast(adw::Toast::new("Nothing to undo"));
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let msg = match action {
+                UndoAction::Rename { current, original_name } => match rf_linux::fileops::rename(&current, &original_name) {
+                    Ok(_) => OpMsg::Done { ok: true, message: format!("Restored name {original_name}") },
+                    Err(e) => OpMsg::Done { ok: false, message: format!("Undo rename failed: {e:#}") },
+                },
+                UndoAction::Created(paths) => match rf_linux::fileops::delete(&paths, false) {
+                    Ok(_) => OpMsg::Done { ok: true, message: format!("Moved {} created item(s) to Trash", paths.len()) },
+                    Err(e) => OpMsg::Done { ok: false, message: format!("Undo create failed: {e:#}") },
+                },
+                UndoAction::Trashed(paths) => {
+                    let wanted: std::collections::HashSet<String> = paths.iter().map(|p| p.display().to_string()).collect();
+                    match rf_linux::recycle::list() {
+                        Ok(all) => {
+                            let matching: Vec<_> = all
+                                .into_iter()
+                                .filter(|item| wanted.contains(&item.original_location))
+                                .collect();
+                            if matching.is_empty() {
+                                OpMsg::Done { ok: false, message: "Trashed items not found to restore".to_string() }
+                            } else {
+                                let cnt = matching.len();
+                                match rf_linux::recycle::restore(&matching) {
+                                    Ok(()) => OpMsg::Done { ok: true, message: format!("Restored {cnt} item(s) from Trash") },
+                                    Err(e) => OpMsg::Done { ok: false, message: format!("Undo trash failed: {e:#}") },
+                                }
+                            }
+                        }
+                        Err(e) => OpMsg::Done { ok: false, message: format!("Undo trash failed: {e:#}") },
+                    }
+                }
+            };
+            let _ = tx.send(msg);
         });
         self.track_background_op(rx);
     }
 
+    pub fn bookmark_current_or_selected(&self) {
+        let sel = self.selected_entries();
+        let target = if sel.len() == 1 && sel[0].is_dir && !sel[0].is_virtual() {
+            Some(sel[0].path.clone())
+        } else if let Location::Dir(d) = self.inner.borrow().location.clone() {
+            Some(d)
+        } else {
+            None
+        };
+        if let Some(dir) = target {
+            (self.callbacks.on_bookmark_dir)(dir);
+        }
+    }
+
+    pub fn open_disk_usage(&self) {
+        let sel = self.selected_entries();
+        let target = if sel.len() == 1 && sel[0].is_dir && !sel[0].is_virtual() {
+            Some(sel[0].path.clone())
+        } else {
+            self.inner.borrow().location.dir_path().map(Path::to_path_buf)
+        };
+        let Some(dir) = target else { return };
+        let pane = self.clone();
+        dialogs::show_disk_usage_dialog(&self.window, dir, Rc::new(move |next_dir| {
+            pane.navigate(Location::Dir(next_dir));
+        }));
+    }
+
     pub fn open_terminal(&self) {
         let sel = self.selected_entries();
-        let target = if sel.len() == 1 && sel[0].is_dir && sel[0].archive_inner.is_none() && sel[0].trash_key.is_none() {
+        let target = if sel.len() == 1 && sel[0].is_dir && !sel[0].is_virtual() {
             Some(sel[0].path.clone())
         } else {
             self.inner.borrow().location.dir_path().map(Path::to_path_buf)
@@ -1176,7 +1704,7 @@ impl FilePane {
 
     pub fn open_properties(&self) {
         let sel = self.selected_entries();
-        let path = if sel.len() == 1 && sel[0].trash_key.is_none() && sel[0].archive_inner.is_none() {
+        let path = if sel.len() == 1 && !sel[0].is_virtual() {
             sel[0].path.clone()
         } else if let Location::Dir(d) = self.inner.borrow().location.clone() {
             d
@@ -1215,13 +1743,30 @@ impl FilePane {
     }
 }
 
-fn build_column_view(selection: &gtk::MultiSelection) -> gtk::ColumnView {
+fn bind_entry_icon(thumbs: &ThumbCache, icon: &gtk::Image, data: &EntryData, px: i32) {
+    if !data.is_dir && !data.is_virtual() && is_previewable_image(&data.path) {
+        thumbs.bind_image(icon, data.path.clone(), data.modified_ms, px, &data.icon_name);
+    } else {
+        unsafe {
+            icon.set_data::<(PathBuf, i32)>("rusfiles-thumb-path", (PathBuf::new(), 0));
+        }
+        icon.remove_css_class("thumb-image");
+        icon.set_icon_name(Some(&data.icon_name));
+    }
+}
+
+fn build_column_view(
+    selection: &gtk::MultiSelection,
+    thumbs: ThumbCache,
+) -> (gtk::ColumnView, Vec<(gtk::ColumnViewColumn, SortKey)>) {
     let cv = gtk::ColumnView::builder()
         .model(selection)
         .show_column_separators(false)
         .show_row_separators(false)
         .build();
     cv.add_css_class("data-table");
+
+    let mut cols = Vec::new();
 
     // Name column
     let name_factory = gtk::SignalListItemFactory::new();
@@ -1235,7 +1780,7 @@ fn build_column_view(selection: &gtk::MultiSelection) -> gtk::ColumnView {
             .margin_top(4)
             .margin_bottom(4)
             .build();
-        let icon = gtk::Image::builder().pixel_size(20).build();
+        let icon = gtk::Image::builder().pixel_size(24).build();
         let link_badge = gtk::Image::builder()
             .icon_name("emblem-symbolic-link")
             .pixel_size(12)
@@ -1251,13 +1796,14 @@ fn build_column_view(selection: &gtk::MultiSelection) -> gtk::ColumnView {
         hbox.append(&label);
         item.set_child(Some(&hbox));
     });
-    name_factory.connect_bind(|_, obj| {
+    let thumbs_col = thumbs.clone();
+    name_factory.connect_bind(move |_, obj| {
         let Some(item) = obj.downcast_ref::<gtk::ListItem>() else { return };
         let Some(fitem) = item.item().and_then(|o| o.downcast::<FileItem>().ok()) else { return };
         let Some(hbox) = item.child().and_then(|w| w.downcast::<gtk::Box>().ok()) else { return };
         let data = fitem.data();
         if let Some(icon) = hbox.first_child().and_then(|w| w.downcast::<gtk::Image>().ok()) {
-            icon.set_icon_name(Some(&data.icon_name));
+            bind_entry_icon(&thumbs_col, &icon, &data, 24);
             if let Some(badge) = icon.next_sibling().and_then(|w| w.downcast::<gtk::Image>().ok()) {
                 badge.set_visible(data.is_symlink);
                 if let Some(label) = badge.next_sibling().and_then(|w| w.downcast::<gtk::Label>().ok()) {
@@ -1266,13 +1812,68 @@ fn build_column_view(selection: &gtk::MultiSelection) -> gtk::ColumnView {
             }
         }
     });
+    let item_cmp = |obj_a: &glib::Object, obj_b: &glib::Object, f: fn(&EntryData, &EntryData) -> std::cmp::Ordering| -> gtk::Ordering {
+        let (Some(fa), Some(fb)) = (obj_a.downcast_ref::<FileItem>(), obj_b.downcast_ref::<FileItem>()) else {
+            return gtk::Ordering::Equal;
+        };
+        let a = fa.data();
+        let b = fb.data();
+        match f(&a, &b) {
+            std::cmp::Ordering::Less => gtk::Ordering::Smaller,
+            std::cmp::Ordering::Greater => gtk::Ordering::Larger,
+            std::cmp::Ordering::Equal => gtk::Ordering::Equal,
+        }
+    };
+
+    let name_sorter = gtk::CustomSorter::new(move |oa, ob| {
+        item_cmp(oa, ob, |a, b| b.is_dir.cmp(&a.is_dir).then_with(|| natural_cmp(&a.name, &b.name)))
+    });
     let name_col = gtk::ColumnViewColumn::builder()
         .title("Name")
         .factory(&name_factory)
+        .sorter(&name_sorter)
         .expand(true)
         .resizable(true)
         .build();
     cv.append_column(&name_col);
+    cols.push((name_col.clone(), SortKey::Name));
+
+    // Type column
+    let type_factory = gtk::SignalListItemFactory::new();
+    type_factory.connect_setup(|_, obj| {
+        let Some(item) = obj.downcast_ref::<gtk::ListItem>() else { return };
+        let label = gtk::Label::builder()
+            .xalign(0.0)
+            .halign(gtk::Align::Start)
+            .valign(gtk::Align::Center)
+            .margin_end(8)
+            .build();
+        label.add_css_class("type-pill");
+        item.set_child(Some(&label));
+    });
+    type_factory.connect_bind(|_, obj| {
+        let Some(item) = obj.downcast_ref::<gtk::ListItem>() else { return };
+        let Some(fitem) = item.item().and_then(|o| o.downcast::<FileItem>().ok()) else { return };
+        let Some(label) = item.child().and_then(|w| w.downcast::<gtk::Label>().ok()) else { return };
+        label.set_text(&fitem.data().type_text);
+    });
+    let type_sorter = gtk::CustomSorter::new(move |oa, ob| {
+        item_cmp(oa, ob, |a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.type_text.to_ascii_lowercase().cmp(&b.type_text.to_ascii_lowercase()))
+                .then_with(|| natural_cmp(&a.name, &b.name))
+        })
+    });
+    let type_col = gtk::ColumnViewColumn::builder()
+        .title("Type")
+        .factory(&type_factory)
+        .sorter(&type_sorter)
+        .fixed_width(120)
+        .resizable(true)
+        .build();
+    cv.append_column(&type_col);
+    cols.push((type_col, SortKey::Type));
 
     // Size column
     let size_factory = gtk::SignalListItemFactory::new();
@@ -1289,13 +1890,18 @@ fn build_column_view(selection: &gtk::MultiSelection) -> gtk::ColumnView {
         let Some(label) = item.child().and_then(|w| w.downcast::<gtk::Label>().ok()) else { return };
         label.set_text(&fitem.data().size_text);
     });
+    let size_sorter = gtk::CustomSorter::new(move |oa, ob| {
+        item_cmp(oa, ob, |a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.size.cmp(&b.size)).then_with(|| natural_cmp(&a.name, &b.name)))
+    });
     let size_col = gtk::ColumnViewColumn::builder()
         .title("Size")
         .factory(&size_factory)
-        .fixed_width(110)
+        .sorter(&size_sorter)
+        .fixed_width(105)
         .resizable(true)
         .build();
     cv.append_column(&size_col);
+    cols.push((size_col, SortKey::Size));
 
     // Modified column
     let date_factory = gtk::SignalListItemFactory::new();
@@ -1312,51 +1918,68 @@ fn build_column_view(selection: &gtk::MultiSelection) -> gtk::ColumnView {
         let Some(label) = item.child().and_then(|w| w.downcast::<gtk::Label>().ok()) else { return };
         label.set_text(&fitem.data().date_text);
     });
+    let date_sorter = gtk::CustomSorter::new(move |oa, ob| {
+        item_cmp(oa, ob, |a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.modified_ms.cmp(&b.modified_ms))
+                .then_with(|| natural_cmp(&a.name, &b.name))
+        })
+    });
     let date_col = gtk::ColumnViewColumn::builder()
         .title("Modified")
         .factory(&date_factory)
+        .sorter(&date_sorter)
         .fixed_width(155)
         .resizable(true)
         .build();
     cv.append_column(&date_col);
+    cols.push((date_col, SortKey::Modified));
 
-    cv
+    cv.sort_by_column(Some(&name_col), gtk::SortType::Ascending);
+
+    (cv, cols)
 }
 
-fn build_grid_view(selection: &gtk::MultiSelection) -> gtk::GridView {
+fn build_grid_view(
+    selection: &gtk::MultiSelection,
+    thumbs: ThumbCache,
+    icon_size: Rc<Cell<i32>>,
+) -> gtk::GridView {
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(|_, obj| {
         let Some(item) = obj.downcast_ref::<gtk::ListItem>() else { return };
         let vbox = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(6)
-            .margin_top(10)
-            .margin_bottom(10)
-            .margin_start(8)
-            .margin_end(8)
-            .width_request(112)
             .halign(gtk::Align::Center)
             .build();
-        let icon = gtk::Image::builder().pixel_size(48).halign(gtk::Align::Center).build();
+        vbox.add_css_class("grid-tile");
+        let icon = gtk::Image::builder().pixel_size(DEFAULT_ICON_SIZE).halign(gtk::Align::Center).build();
         let label = gtk::Label::builder()
             .lines(2)
             .wrap(true)
             .wrap_mode(gtk::pango::WrapMode::WordChar)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .justify(gtk::Justification::Center)
-            .max_width_chars(14)
+            .max_width_chars(15)
             .build();
         vbox.append(&icon);
         vbox.append(&label);
         item.set_child(Some(&vbox));
     });
-    factory.connect_bind(|_, obj| {
+    let thumbs_grid = thumbs;
+    let size_grid = icon_size;
+    factory.connect_bind(move |_, obj| {
         let Some(item) = obj.downcast_ref::<gtk::ListItem>() else { return };
         let Some(fitem) = item.item().and_then(|o| o.downcast::<FileItem>().ok()) else { return };
         let Some(vbox) = item.child().and_then(|w| w.downcast::<gtk::Box>().ok()) else { return };
+        let px = size_grid.get();
+        vbox.set_width_request(px + 44);
         let data = fitem.data();
         if let Some(icon) = vbox.first_child().and_then(|w| w.downcast::<gtk::Image>().ok()) {
-            icon.set_icon_name(Some(&data.icon_name));
+            icon.set_pixel_size(px);
+            bind_entry_icon(&thumbs_grid, &icon, &data, px);
             if let Some(label) = icon.next_sibling().and_then(|w| w.downcast::<gtk::Label>().ok()) {
                 label.set_text(&data.name);
             }

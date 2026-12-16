@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 TheHamiX <https://github.com/TheHamiX/TurboFiles>
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -11,9 +11,13 @@ use adw::prelude::*;
 use adw::{gdk, gio, glib, gtk};
 
 use crate::dialogs;
-use crate::model::{SortKey, format_size};
+use crate::inspector::InspectorPane;
+use crate::model::SortKey;
+use crate::model::format_size;
 use crate::ops::{self, ClipboardState, Location};
 use crate::pane::{FilePane, PaneCallbacks, ViewMode};
+use crate::settings::{DEFAULT_ICON_SIZE, RusSettings};
+use crate::thumbs::ThumbCache;
 
 #[derive(Clone)]
 struct TabState {
@@ -41,18 +45,24 @@ struct WindowState {
     tab_view: adw::TabView,
     tabs: Rc<RefCell<HashMap<adw::TabPage, TabState>>>,
     clipboard: ClipboardState,
+    thumbs: ThumbCache,
+    inspector: InspectorPane,
+    settings: Rc<RefCell<RusSettings>>,
     window_title: adw::WindowTitle,
     btn_back: gtk::Button,
     btn_fwd: gtk::Button,
     btn_sidebar: gtk::ToggleButton,
     btn_split: gtk::ToggleButton,
     btn_view: gtk::Button,
+    btn_bookmark: gtk::Button,
+    btn_inspector: gtk::ToggleButton,
     view_mode: Rc<RefCell<ViewMode>>,
     sort_key: Rc<RefCell<SortKey>>,
     sort_desc: Rc<RefCell<bool>>,
     sidebar_list: gtk::ListBox,
     sidebar_rows: Rc<RefCell<Vec<Location>>>,
     split_view: adw::NavigationSplitView,
+    guard_chrome: Rc<Cell<bool>>,
 }
 
 impl WindowState {
@@ -67,10 +77,28 @@ impl WindowState {
 
     fn sync_chrome(&self) {
         let Some(page) = self.active_tab_page() else { return };
-        let pane_opt = self.tabs.borrow().get(&page).map(TabState::active_pane);
-        let has_split = self.tabs.borrow().get(&page).is_some_and(|t| t.secondary.is_some());
-        self.btn_split.set_active(has_split);
+        self.guard_chrome.set(true);
 
+        // Update split active indicator across tabs
+        {
+            let map = self.tabs.borrow();
+            if let Some(ts) = map.get(&page) {
+                let has_split = ts.secondary.is_some();
+                self.btn_split.set_active(has_split);
+                ts.primary.set_active_visual(has_split && !ts.active_secondary);
+                if let Some(sec) = &ts.secondary {
+                    sec.set_active_visual(ts.active_secondary);
+                }
+            }
+        }
+
+        let mode = *self.view_mode.borrow();
+        self.btn_view.set_icon_name(match mode {
+            ViewMode::List => "view-grid-symbolic",
+            ViewMode::Grid => "view-list-symbolic",
+        });
+
+        let pane_opt = self.tabs.borrow().get(&page).map(TabState::active_pane);
         if let Some(pane) = pane_opt {
             let loc = pane.location();
             let title = loc.title();
@@ -81,16 +109,40 @@ impl WindowState {
             self.window.set_title(Some(&format!("{title} — RusFiles")));
             self.btn_back.set_sensitive(pane.can_go_back());
             self.btn_fwd.set_sensitive(pane.can_go_forward());
+
+            let bookmarked = match &loc {
+                Location::Dir(d) => self.settings.borrow().is_bookmarked(d),
+                _ => false,
+            };
+            self.btn_bookmark.set_sensitive(matches!(loc, Location::Dir(_)));
+            self.btn_bookmark.set_icon_name(if bookmarked {
+                "starred-symbolic"
+            } else {
+                "non-starred-symbolic"
+            });
+
+            let sel = pane.selected_entries();
+            let first = sel.first().cloned();
+            let bytes: u64 = sel.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
+            self.inspector.update_for_selection(first, sel.len(), bytes);
         }
+        self.guard_chrome.set(false);
     }
 
     fn make_pane(&self, page_key: Option<adw::TabPage>, is_secondary: bool, loc: Location) -> FilePane {
         let ws_loc = self.clone();
         let ws_tab = self.clone();
         let ws_focus = self.clone();
+        let ws_sel = self.clone();
+        let ws_bm = self.clone();
+        let icon_size = self.settings.borrow().grid_icon_size;
+        let show_hidden = self.settings.borrow().show_hidden;
+
         let pane = FilePane::new(
             loc,
             self.clipboard.clone(),
+            self.thumbs.clone(),
+            icon_size,
             self.window.clone(),
             self.toast_overlay.clone(),
             PaneCallbacks {
@@ -108,9 +160,16 @@ impl WindowState {
                     }
                     ws_focus.sync_chrome();
                 }),
+                on_selection_changed: Box::new(move |first, count, bytes| {
+                    ws_sel.inspector.update_for_selection(first, count, bytes);
+                }),
+                on_bookmark_dir: Box::new(move |dir| {
+                    ws_bm.toggle_bookmark_path(dir);
+                }),
             },
         );
         pane.set_view_mode(*self.view_mode.borrow());
+        pane.set_show_hidden(show_hidden);
         pane.set_sort(*self.sort_key.borrow(), *self.sort_desc.borrow());
         pane
     }
@@ -152,6 +211,7 @@ impl WindowState {
                 }
                 ts.secondary = None;
                 ts.active_secondary = false;
+                ts.primary.set_active_visual(false);
                 ts.container.append(&ts.primary.root);
             }
             drop(map);
@@ -188,11 +248,75 @@ impl WindowState {
         self.sync_chrome();
     }
 
+    fn set_view_mode_all(&self, mode: ViewMode) {
+        *self.view_mode.borrow_mut() = mode;
+        {
+            let mut cfg = self.settings.borrow_mut();
+            cfg.view_mode = match mode {
+                ViewMode::List => "list".to_string(),
+                ViewMode::Grid => "grid".to_string(),
+            };
+            cfg.save();
+        }
+        for ts in self.tabs.borrow().values() {
+            ts.primary.set_view_mode(mode);
+            if let Some(sec) = &ts.secondary {
+                sec.set_view_mode(mode);
+            }
+        }
+        self.sync_chrome();
+    }
+
+    fn adjust_zoom(&self, delta: i32, reset: bool) {
+        let next = if reset {
+            DEFAULT_ICON_SIZE
+        } else {
+            let cur = self
+                .active_pane()
+                .map(|p| p.grid_icon_size())
+                .unwrap_or_else(|| self.settings.borrow().grid_icon_size);
+            (cur + delta).clamp(48, 144)
+        };
+        {
+            let mut cfg = self.settings.borrow_mut();
+            cfg.grid_icon_size = next;
+            cfg.save();
+        }
+        for ts in self.tabs.borrow().values() {
+            ts.primary.set_grid_icon_size(next);
+            if let Some(sec) = &ts.secondary {
+                sec.set_grid_icon_size(next);
+            }
+        }
+    }
+
+    fn toggle_bookmark_path(&self, dir: PathBuf) {
+        let added = {
+            let mut cfg = self.settings.borrow_mut();
+            let res = cfg.toggle_bookmark(dir.clone());
+            cfg.save();
+            res
+        };
+        let label = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| dir.display().to_string());
+        let msg = if added {
+            format!("Bookmarked \"{label}\"")
+        } else {
+            format!("Removed \"{label}\" from bookmarks")
+        };
+        self.toast_overlay.add_toast(adw::Toast::new(&msg));
+        self.refresh_sidebar();
+        self.sync_chrome();
+    }
+
     fn refresh_sidebar(&self) {
         while let Some(row) = self.sidebar_list.first_child() {
             self.sidebar_list.remove(&row);
         }
         let mut locs = Vec::new();
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
 
         let add_place = |list: &gtk::ListBox, locs: &mut Vec<Location>, label: &str, icon: &str, loc: Location| {
             let row_box = gtk::Box::builder()
@@ -211,7 +335,6 @@ impl WindowState {
             locs.push(loc);
         };
 
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         add_place(&self.sidebar_list, &mut locs, "Home", "user-home-symbolic", Location::Dir(home.clone()));
         if let Some(p) = dirs::desktop_dir().filter(|p| p.exists()) {
             add_place(&self.sidebar_list, &mut locs, "Desktop", "user-desktop-symbolic", Location::Dir(p));
@@ -238,6 +361,69 @@ impl WindowState {
         };
         add_place(&self.sidebar_list, &mut locs, "Trash", trash_icon, Location::Trash);
 
+        // Bookmarks section
+        let bookmarks = self.settings.borrow().bookmarks.clone();
+        if !bookmarks.is_empty() {
+            let hdr = gtk::ListBoxRow::builder().selectable(false).activatable(false).build();
+            let sep_box = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .spacing(4)
+                .margin_top(10)
+                .margin_bottom(2)
+                .margin_start(8)
+                .build();
+            sep_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+            let title = gtk::Label::builder().label("Bookmarks").xalign(0.0).build();
+            title.add_css_class("heading");
+            title.add_css_class("dim-label");
+            sep_box.append(&title);
+            hdr.set_child(Some(&sep_box));
+            self.sidebar_list.append(&hdr);
+            locs.push(Location::Dir(home.clone()));
+
+            for bm in bookmarks {
+                let row_box = gtk::Box::builder()
+                    .orientation(gtk::Orientation::Horizontal)
+                    .spacing(8)
+                    .margin_top(4)
+                    .margin_bottom(4)
+                    .margin_start(4)
+                    .margin_end(2)
+                    .build();
+                row_box.append(&gtk::Image::from_icon_name("starred-symbolic"));
+                let name = bm
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| bm.display().to_string());
+                let lbl = gtk::Label::builder()
+                    .label(&name)
+                    .xalign(0.0)
+                    .hexpand(true)
+                    .ellipsize(gtk::pango::EllipsizeMode::End)
+                    .tooltip_text(&bm.display().to_string())
+                    .build();
+                let remove_btn = gtk::Button::builder()
+                    .icon_name("window-close-symbolic")
+                    .tooltip_text("Remove bookmark")
+                    .valign(gtk::Align::Center)
+                    .build();
+                remove_btn.add_css_class("flat");
+                remove_btn.add_css_class("circular");
+                let ws_rm = self.clone();
+                let path_rm = bm.clone();
+                remove_btn.connect_clicked(move |_| {
+                    ws_rm.toggle_bookmark_path(path_rm.clone());
+                });
+
+                row_box.append(&lbl);
+                row_box.append(&remove_btn);
+                self.sidebar_list.append(&row_box);
+                locs.push(Location::Dir(bm));
+            }
+        }
+
+        // Devices & Mounts section
         let drives = ops::load_drives();
         if !drives.is_empty() {
             let hdr = gtk::ListBoxRow::builder().selectable(false).activatable(false).build();
@@ -305,11 +491,14 @@ impl WindowState {
 }
 
 pub fn build_window(app: &adw::Application, initial_dir: PathBuf) -> adw::ApplicationWindow {
+    let settings = RusSettings::load();
+    settings.apply_theme();
+
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("RusFiles")
-        .default_width(1180)
-        .default_height(760)
+        .default_width(settings.window_width)
+        .default_height(settings.window_height)
         .build();
 
     let toast_overlay = adw::ToastOverlay::new();
@@ -318,7 +507,7 @@ pub fn build_window(app: &adw::Application, initial_dir: PathBuf) -> adw::Applic
     // Sidebar
     let sidebar_toolbar = adw::ToolbarView::new();
     let sidebar_header = adw::HeaderBar::new();
-    let sidebar_title = adw::WindowTitle::new("RusFiles", "");
+    let sidebar_title = adw::WindowTitle::new("RusFiles", "v2.0");
     sidebar_header.set_title_widget(Some(&sidebar_title));
     let btn_refresh_drives = gtk::Button::builder()
         .icon_name("view-refresh-symbolic")
@@ -376,13 +565,22 @@ pub fn build_window(app: &adw::Application, initial_dir: PathBuf) -> adw::Applic
         .icon_name("system-search-symbolic")
         .tooltip_text("Search Folder (Ctrl+F)")
         .build();
+    let btn_bookmark = gtk::Button::builder()
+        .icon_name("non-starred-symbolic")
+        .tooltip_text("Bookmark Folder (Ctrl+D)")
+        .build();
     let btn_view = gtk::Button::builder()
-        .icon_name("view-grid-symbolic")
-        .tooltip_text("Switch List / Grid View")
+        .icon_name(if settings.view_mode == "grid" { "view-list-symbolic" } else { "view-grid-symbolic" })
+        .tooltip_text("Switch List / Grid View (Ctrl+1 / Ctrl+2)")
         .build();
     let btn_split = gtk::ToggleButton::builder()
         .icon_name("view-dual-symbolic")
         .tooltip_text("Split View (F3)")
+        .build();
+    let btn_inspector = gtk::ToggleButton::builder()
+        .icon_name("dialog-information-symbolic")
+        .active(settings.show_inspector)
+        .tooltip_text("Live Inspector (F4)")
         .build();
     let btn_new_tab = gtk::Button::builder()
         .icon_name("tab-new-symbolic")
@@ -397,9 +595,11 @@ pub fn build_window(app: &adw::Application, initial_dir: PathBuf) -> adw::Applic
         .build();
 
     content_header.pack_end(&btn_menu);
+    content_header.pack_end(&btn_inspector);
     content_header.pack_end(&btn_new_tab);
     content_header.pack_end(&btn_split);
     content_header.pack_end(&btn_view);
+    content_header.pack_end(&btn_bookmark);
     content_header.pack_end(&btn_search);
 
     let tab_view = adw::TabView::new();
@@ -408,10 +608,24 @@ pub fn build_window(app: &adw::Application, initial_dir: PathBuf) -> adw::Applic
         .autohide(true)
         .build();
 
+    let thumbs = ThumbCache::new();
+    let inspector = InspectorPane::new(thumbs.clone(), toast_overlay.clone());
+    inspector.set_visible_inspected(settings.show_inspector);
+
+    let main_hbox = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+    tab_view.set_hexpand(true);
+    tab_view.set_vexpand(true);
+    main_hbox.append(&tab_view);
+    main_hbox.append(&inspector.root);
+
     let content_toolbar = adw::ToolbarView::new();
     content_toolbar.add_top_bar(&content_header);
     content_toolbar.add_top_bar(&tab_bar);
-    content_toolbar.set_content(Some(&tab_view));
+    content_toolbar.set_content(Some(&main_hbox));
 
     let content_page = adw::NavigationPage::builder()
         .title("RusFiles")
@@ -421,11 +635,17 @@ pub fn build_window(app: &adw::Application, initial_dir: PathBuf) -> adw::Applic
     let split_view = adw::NavigationSplitView::builder()
         .sidebar(&sidebar_page)
         .content(&content_page)
-        .min_sidebar_width(210.0)
-        .max_sidebar_width(280.0)
+        .min_sidebar_width(220.0)
+        .max_sidebar_width(295.0)
         .build();
 
     toast_overlay.set_child(Some(&split_view));
+
+    let initial_view = if settings.view_mode == "grid" {
+        ViewMode::Grid
+    } else {
+        ViewMode::List
+    };
 
     let state = WindowState {
         window: window.clone(),
@@ -433,24 +653,52 @@ pub fn build_window(app: &adw::Application, initial_dir: PathBuf) -> adw::Applic
         tab_view: tab_view.clone(),
         tabs: Rc::new(RefCell::new(HashMap::new())),
         clipboard: Rc::new(RefCell::new(None)),
+        thumbs,
+        inspector,
+        settings: Rc::new(RefCell::new(settings)),
         window_title,
         btn_back: btn_back.clone(),
         btn_fwd: btn_fwd.clone(),
         btn_sidebar: btn_sidebar.clone(),
         btn_split: btn_split.clone(),
         btn_view: btn_view.clone(),
-        view_mode: Rc::new(RefCell::new(ViewMode::List)),
+        btn_bookmark: btn_bookmark.clone(),
+        btn_inspector: btn_inspector.clone(),
+        view_mode: Rc::new(RefCell::new(initial_view)),
         sort_key: Rc::new(RefCell::new(SortKey::Name)),
         sort_desc: Rc::new(RefCell::new(false)),
         sidebar_list: sidebar_list.clone(),
         sidebar_rows: Rc::new(RefCell::new(Vec::new())),
         split_view: split_view.clone(),
+        guard_chrome: Rc::new(Cell::new(false)),
     };
 
     state.refresh_sidebar();
-    wire_window_signals(&state, &btn_sidebar, &btn_refresh_drives, &btn_back, &btn_fwd, &btn_up, &btn_search, &btn_view, &btn_split, &btn_new_tab);
+    wire_window_signals(
+        &state,
+        &btn_sidebar,
+        &btn_refresh_drives,
+        &btn_back,
+        &btn_fwd,
+        &btn_up,
+        &btn_search,
+        &btn_bookmark,
+        &btn_view,
+        &btn_split,
+        &btn_inspector,
+        &btn_new_tab,
+    );
     install_window_actions(&state);
     install_shortcuts(&state);
+
+    let st_close = state.clone();
+    window.connect_close_request(move |w| {
+        let mut cfg = st_close.settings.borrow_mut();
+        cfg.window_width = w.width().max(720);
+        cfg.window_height = w.height().max(480);
+        cfg.save();
+        glib::Propagation::Proceed
+    });
 
     let start_loc = if initial_dir.is_dir() {
         Location::Dir(initial_dir)
@@ -464,6 +712,7 @@ pub fn build_window(app: &adw::Application, initial_dir: PathBuf) -> adw::Applic
     window
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wire_window_signals(
     state: &WindowState,
     btn_sidebar: &gtk::ToggleButton,
@@ -472,8 +721,10 @@ fn wire_window_signals(
     btn_fwd: &gtk::Button,
     btn_up: &gtk::Button,
     btn_search: &gtk::Button,
+    btn_bookmark: &gtk::Button,
     btn_view: &gtk::Button,
     btn_split: &gtk::ToggleButton,
+    btn_inspector: &gtk::ToggleButton,
     btn_new_tab: &gtk::Button,
 ) {
     let sv = state.split_view.clone();
@@ -519,28 +770,46 @@ fn wire_window_signals(
         if let Some(p) = st.active_pane() { p.toggle_search(); }
     });
     let st = state.clone();
-    btn_view.connect_clicked(move |b| {
-        let next = {
-            let mut m = st.view_mode.borrow_mut();
-            *m = match *m {
-                ViewMode::List => ViewMode::Grid,
-                ViewMode::Grid => ViewMode::List,
-            };
-            *m
-        };
-        b.set_icon_name(match next {
-            ViewMode::List => "view-grid-symbolic",
-            ViewMode::Grid => "view-list-symbolic",
-        });
-        for ts in st.tabs.borrow().values() {
-            ts.primary.set_view_mode(next);
-            if let Some(sec) = &ts.secondary {
-                sec.set_view_mode(next);
+    btn_bookmark.connect_clicked(move |_| {
+        if let Some(p) = st.active_pane() {
+            if let Location::Dir(dir) = p.location() {
+                st.toggle_bookmark_path(dir);
             }
         }
     });
     let st = state.clone();
-    btn_split.connect_clicked(move |_| st.toggle_split_view());
+    btn_view.connect_clicked(move |_| {
+        let next = match *st.view_mode.borrow() {
+            ViewMode::List => ViewMode::Grid,
+            ViewMode::Grid => ViewMode::List,
+        };
+        st.set_view_mode_all(next);
+    });
+    let st = state.clone();
+    btn_split.connect_clicked(move |_| {
+        if st.guard_chrome.get() {
+            return;
+        }
+        st.toggle_split_view();
+    });
+    let st = state.clone();
+    btn_inspector.connect_toggled(move |b| {
+        let show = b.is_active();
+        {
+            let mut cfg = st.settings.borrow_mut();
+            cfg.show_inspector = show;
+            cfg.save();
+        }
+        st.inspector.set_visible_inspected(show);
+        if show
+            && let Some(pane) = st.active_pane()
+        {
+            let sel = pane.selected_entries();
+            let first = sel.first().cloned();
+            let bytes: u64 = sel.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
+            st.inspector.update_for_selection(first, sel.len(), bytes);
+        }
+    });
     let st = state.clone();
     btn_new_tab.connect_clicked(move |_| {
         let loc = st
@@ -568,19 +837,39 @@ fn build_primary_menu() -> gio::Menu {
 
     let s1 = gio::Menu::new();
     s1.append(Some("New Folder…"), Some("win.new-folder"));
+    s1.append(Some("New Empty File…"), Some("win.new-file"));
     s1.append(Some("Open in Terminal"), Some("win.open-terminal"));
-    s1.append(Some("Show Hidden Files"), Some("win.toggle-hidden"));
     menu.append_section(None, &s1);
+
+    let s_view = gio::Menu::new();
+    s_view.append(Some("Quick Filter (Ctrl+I)"), Some("win.toggle-filter"));
+    s_view.append(Some("Live Inspector (F4)"), Some("win.toggle-inspector"));
+    s_view.append(Some("Show Hidden Files (Ctrl+H)"), Some("win.toggle-hidden"));
+    s_view.append(Some("Analyze Disk Usage…"), Some("win.disk-usage"));
+    menu.append_section(None, &s_view);
+
+    let zoom_menu = gio::Menu::new();
+    zoom_menu.append(Some("Zoom In (Ctrl++)"), Some("win.zoom-in"));
+    zoom_menu.append(Some("Zoom Out (Ctrl+-)"), Some("win.zoom-out"));
+    zoom_menu.append(Some("Reset Zoom (Ctrl+0)"), Some("win.zoom-reset"));
+    menu.append_submenu(Some("Icon Size"), &zoom_menu);
 
     let sort_menu = gio::Menu::new();
     sort_menu.append(Some("Name"), Some("win.sort('name')"));
+    sort_menu.append(Some("Type"), Some("win.sort('type')"));
     sort_menu.append(Some("Size"), Some("win.sort('size')"));
     sort_menu.append(Some("Modified"), Some("win.sort('modified')"));
-    sort_menu.append(Some("Type"), Some("win.sort('type')"));
     sort_menu.append(Some("Reverse Order"), Some("win.sort-reverse"));
     menu.append_submenu(Some("Sort By"), &sort_menu);
 
+    let theme_menu = gio::Menu::new();
+    theme_menu.append(Some("System Default"), Some("win.theme('system')"));
+    theme_menu.append(Some("Light"), Some("win.theme('light')"));
+    theme_menu.append(Some("Dark"), Some("win.theme('dark')"));
+    menu.append_submenu(Some("Appearance"), &theme_menu);
+
     let s2 = gio::Menu::new();
+    s2.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
     s2.append(Some("About RusFiles"), Some("win.about"));
     menu.append_section(None, &s2);
 
@@ -588,26 +877,58 @@ fn build_primary_menu() -> gio::Menu {
 }
 
 fn install_window_actions(state: &WindowState) {
-    let st = state.clone();
-    let act_hidden = gio::SimpleAction::new("toggle-hidden", None);
-    act_hidden.connect_activate(move |_, _| {
-        if let Some(p) = st.active_pane() { p.toggle_hidden(); }
-    });
-    state.window.add_action(&act_hidden);
+    let add_simple = |name: &str, f: Box<dyn Fn()>| {
+        let act = gio::SimpleAction::new(name, None);
+        act.connect_activate(move |_, _| f());
+        state.window.add_action(&act);
+    };
 
     let st = state.clone();
-    let act_nf = gio::SimpleAction::new("new-folder", None);
-    act_nf.connect_activate(move |_, _| {
+    add_simple("toggle-hidden", Box::new(move || {
+        if let Some(p) = st.active_pane() {
+            p.toggle_hidden();
+            let mut cfg = st.settings.borrow_mut();
+            cfg.show_hidden = p.show_hidden();
+            cfg.save();
+        }
+    }));
+
+    let st = state.clone();
+    add_simple("toggle-filter", Box::new(move || {
+        if let Some(p) = st.active_pane() { p.toggle_filter(); }
+    }));
+
+    let st = state.clone();
+    add_simple("toggle-inspector", Box::new(move || {
+        st.btn_inspector.set_active(!st.btn_inspector.is_active());
+    }));
+
+    let st = state.clone();
+    add_simple("new-folder", Box::new(move || {
         if let Some(p) = st.active_pane() { p.prompt_new_folder(); }
-    });
-    state.window.add_action(&act_nf);
+    }));
 
     let st = state.clone();
-    let act_term = gio::SimpleAction::new("open-terminal", None);
-    act_term.connect_activate(move |_, _| {
+    add_simple("new-file", Box::new(move || {
+        if let Some(p) = st.active_pane() { p.prompt_new_file(); }
+    }));
+
+    let st = state.clone();
+    add_simple("disk-usage", Box::new(move || {
+        if let Some(p) = st.active_pane() { p.open_disk_usage(); }
+    }));
+
+    let st = state.clone();
+    add_simple("open-terminal", Box::new(move || {
         if let Some(p) = st.active_pane() { p.open_terminal(); }
-    });
-    state.window.add_action(&act_term);
+    }));
+
+    let st = state.clone();
+    add_simple("zoom-in", Box::new(move || st.adjust_zoom(16, false)));
+    let st = state.clone();
+    add_simple("zoom-out", Box::new(move || st.adjust_zoom(-16, false)));
+    let st = state.clone();
+    add_simple("zoom-reset", Box::new(move || st.adjust_zoom(0, true)));
 
     let st = state.clone();
     let act_sort = gio::SimpleAction::new("sort", Some(glib::VariantTy::STRING));
@@ -631,8 +952,7 @@ fn install_window_actions(state: &WindowState) {
     state.window.add_action(&act_sort);
 
     let st = state.clone();
-    let act_rev = gio::SimpleAction::new("sort-reverse", None);
-    act_rev.connect_activate(move |_, _| {
+    add_simple("sort-reverse", Box::new(move || {
         let desc = {
             let mut d = st.sort_desc.borrow_mut();
             *d = !*d;
@@ -645,15 +965,29 @@ fn install_window_actions(state: &WindowState) {
                 sec.set_sort(key, desc);
             }
         }
+    }));
+
+    let st = state.clone();
+    let act_theme = gio::SimpleAction::new("theme", Some(glib::VariantTy::STRING));
+    act_theme.connect_activate(move |_, param| {
+        let Some(theme_str) = param.and_then(|v| v.str()) else { return };
+        let mut cfg = st.settings.borrow_mut();
+        cfg.theme = theme_str.to_string();
+        cfg.normalize();
+        cfg.apply_theme();
+        cfg.save();
     });
-    state.window.add_action(&act_rev);
+    state.window.add_action(&act_theme);
+
+    let win_sc = state.window.clone();
+    add_simple("shortcuts", Box::new(move || {
+        dialogs::show_shortcuts_dialog(&win_sc);
+    }));
 
     let win_about = state.window.clone();
-    let act_about = gio::SimpleAction::new("about", None);
-    act_about.connect_activate(move |_, _| {
+    add_simple("about", Box::new(move || {
         dialogs::show_about(&win_about);
-    });
-    state.window.add_action(&act_about);
+    }));
 }
 
 fn install_shortcuts(state: &WindowState) {
@@ -664,7 +998,13 @@ fn install_shortcuts(state: &WindowState) {
         let is_ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
         let is_alt = mods.contains(gdk::ModifierType::ALT_MASK);
         let is_shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
-        let typing = gtk::prelude::GtkWindowExt::focus(&st.window).is_some_and(|w| w.is::<gtk::Text>());
+        let focus_w = gtk::prelude::GtkWindowExt::focus(&st.window);
+        let typing = focus_w
+            .as_ref()
+            .is_some_and(|w| w.is::<gtk::Text>() || w.is::<gtk::TextView>());
+        let on_button = focus_w
+            .as_ref()
+            .is_some_and(|w| w.is::<gtk::Button>() || w.is::<gtk::ToggleButton>());
 
         if is_ctrl && key == gdk::Key::t {
             let loc = st
@@ -690,12 +1030,61 @@ fn install_shortcuts(state: &WindowState) {
             if let Some(p) = st.active_pane() { p.toggle_search(); }
             return glib::Propagation::Stop;
         }
+        if is_ctrl && key == gdk::Key::i {
+            if let Some(p) = st.active_pane() { p.toggle_filter(); }
+            return glib::Propagation::Stop;
+        }
         if is_ctrl && key == gdk::Key::h {
-            if let Some(p) = st.active_pane() { p.toggle_hidden(); }
+            if let Some(p) = st.active_pane() {
+                p.toggle_hidden();
+                let mut cfg = st.settings.borrow_mut();
+                cfg.show_hidden = p.show_hidden();
+                cfg.save();
+            }
+            return glib::Propagation::Stop;
+        }
+        if is_ctrl && (key == gdk::Key::d || key == gdk::Key::D) {
+            if is_shift {
+                if let Some(p) = st.active_pane() { p.duplicate_selected(); }
+            } else if let Some(p) = st.active_pane() {
+                p.bookmark_current_or_selected();
+            }
+            return glib::Propagation::Stop;
+        }
+        if is_ctrl && (key == gdk::Key::plus || key == gdk::Key::equal || key == gdk::Key::KP_Add) {
+            st.adjust_zoom(16, false);
+            return glib::Propagation::Stop;
+        }
+        if is_ctrl && (key == gdk::Key::minus || key == gdk::Key::KP_Subtract) {
+            st.adjust_zoom(-16, false);
+            return glib::Propagation::Stop;
+        }
+        if is_ctrl && (key == gdk::Key::_0 || key == gdk::Key::KP_0) {
+            st.adjust_zoom(0, true);
+            return glib::Propagation::Stop;
+        }
+        if is_ctrl && key == gdk::Key::_1 {
+            st.set_view_mode_all(ViewMode::List);
+            return glib::Propagation::Stop;
+        }
+        if is_ctrl && key == gdk::Key::_2 {
+            st.set_view_mode_all(ViewMode::Grid);
+            return glib::Propagation::Stop;
+        }
+        if is_ctrl && (key == gdk::Key::question || key == gdk::Key::slash) {
+            dialogs::show_shortcuts_dialog(&st.window);
+            return glib::Propagation::Stop;
+        }
+        if key == gdk::Key::F1 {
+            dialogs::show_shortcuts_dialog(&st.window);
             return glib::Propagation::Stop;
         }
         if key == gdk::Key::F3 {
             st.toggle_split_view();
+            return glib::Propagation::Stop;
+        }
+        if key == gdk::Key::F4 {
+            st.btn_inspector.set_active(!st.btn_inspector.is_active());
             return glib::Propagation::Stop;
         }
         if key == gdk::Key::F9 {
@@ -722,6 +1111,14 @@ fn install_shortcuts(state: &WindowState) {
             if let Some(p) = st.active_pane() { p.prompt_new_folder(); }
             return glib::Propagation::Stop;
         }
+        if is_ctrl && is_alt && key == gdk::Key::n {
+            if let Some(p) = st.active_pane() { p.prompt_new_file(); }
+            return glib::Propagation::Stop;
+        }
+        if is_ctrl && key == gdk::Key::m {
+            if let Some(p) = st.active_pane() { p.prompt_bulk_rename(); }
+            return glib::Propagation::Stop;
+        }
         if is_alt && key == gdk::Key::Return {
             if let Some(p) = st.active_pane() { p.open_properties(); }
             return glib::Propagation::Stop;
@@ -731,6 +1128,14 @@ fn install_shortcuts(state: &WindowState) {
             return glib::Propagation::Proceed;
         }
 
+        if key == gdk::Key::space && !is_ctrl && !is_alt && !on_button {
+            if let Some(p) = st.active_pane() { p.quick_look(); }
+            return glib::Propagation::Stop;
+        }
+        if is_ctrl && is_shift && (key == gdk::Key::C || key == gdk::Key::c) {
+            if let Some(p) = st.active_pane() { p.copy_path_to_clipboard(); }
+            return glib::Propagation::Stop;
+        }
         if is_ctrl && key == gdk::Key::c {
             if let Some(p) = st.active_pane() { p.copy_selected(); }
             return glib::Propagation::Stop;
@@ -741,6 +1146,10 @@ fn install_shortcuts(state: &WindowState) {
         }
         if is_ctrl && key == gdk::Key::v {
             if let Some(p) = st.active_pane() { p.paste_here(); }
+            return glib::Propagation::Stop;
+        }
+        if is_ctrl && key == gdk::Key::z {
+            if let Some(p) = st.active_pane() { p.undo(); }
             return glib::Propagation::Stop;
         }
         if key == gdk::Key::F2 {

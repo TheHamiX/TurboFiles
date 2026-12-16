@@ -6,11 +6,17 @@
 #[cfg(target_os = "linux")]
 mod dialogs;
 #[cfg(target_os = "linux")]
+mod inspector;
+#[cfg(target_os = "linux")]
 mod model;
 #[cfg(target_os = "linux")]
 mod ops;
 #[cfg(target_os = "linux")]
 mod pane;
+#[cfg(target_os = "linux")]
+mod settings;
+#[cfg(target_os = "linux")]
+mod thumbs;
 #[cfg(target_os = "linux")]
 mod window;
 
@@ -23,12 +29,25 @@ fn main() {
 fn main() -> libadwaita::glib::ExitCode {
     use libadwaita as adw;
     use adw::prelude::*;
-    use adw::gio;
+    use adw::{gdk, gio, gtk};
 
     let app = adw::Application::builder()
         .application_id("io.github.thehamix.RusFiles")
         .flags(gio::ApplicationFlags::HANDLES_OPEN)
         .build();
+
+    app.connect_startup(|_| {
+        if let Some(display) = gdk::Display::default() {
+            let provider = gtk::CssProvider::new();
+            provider.load_from_data(include_str!("style.css"));
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+        settings::RusSettings::load().apply_theme();
+    });
 
     app.connect_activate(|app| {
         if let Some(win) = app.active_window() {
