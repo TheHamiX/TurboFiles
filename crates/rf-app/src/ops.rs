@@ -2,6 +2,8 @@
 //! Everything that can block runs on worker threads or the shell STA thread.
 
 use crate::t;
+#[cfg(not(windows))]
+use crate::gpui_windows_shim as gpui_windows;
 use std::path::PathBuf;
 
 use futures::channel::oneshot;

@@ -7,6 +7,8 @@
 //! on real glass whose chosen option is ticked at the leading edge and whose highlight is one capsule that glides between the rows.
 
 use std::cell::Cell;
+#[cfg(not(windows))]
+use crate::gpui_windows_shim as gpui_windows;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 

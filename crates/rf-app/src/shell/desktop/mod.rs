@@ -29,8 +29,15 @@
 //! | `wall` | the wallpaper bitmap | synthetic picture |
 //! | `view`, `input`, `operations`, `actions`, `menus` | the GPUI view | not unit-testable (windows); run live (`actions` has the bin's job over a fake) |
 
-pub mod args;
 pub mod choices;
+pub mod typeahead;
+
+#[cfg(not(windows))]
+pub use crate::linux_stubs::desktop_api::*;
+
+#[cfg(windows)]
+mod win_impl {
+pub mod args;
 pub mod drop;
 pub mod geometry;
 pub mod label;
@@ -46,7 +53,6 @@ pub mod select;
 pub mod shared;
 pub mod source;
 pub mod tile;
-pub mod typeahead;
 pub mod wall;
 
 mod actions;
@@ -149,3 +155,6 @@ pub fn open_preview(args: PreviewArgs, cx: &mut App) {
         Err(e) => log::error!("desktop preview: {e:#}"),
     }
 }
+}
+#[cfg(windows)]
+pub use win_impl::*;

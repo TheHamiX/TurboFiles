@@ -4,6 +4,8 @@
 //! merges batches and paints. Navigating away cancels the in-flight listing.
 
 use crate::t;
+#[cfg(not(windows))]
+use crate::gpui_windows_shim as gpui_windows;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

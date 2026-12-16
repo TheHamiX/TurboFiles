@@ -1,6 +1,17 @@
 //! rustyfiles ve DirectLook'un ortak kodu; iki program da bu kütüphaneyi kullanır.
 
+#[cfg(target_os = "linux")]
+extern crate rf_linux as rf_win;
 mod actions;
+#[cfg(not(windows))]
+pub(crate) mod gpui_windows_shim;
+#[cfg(not(windows))]
+use gpui_windows_shim as gpui_windows;
+#[cfg(not(windows))]
+mod linux_stubs;
+#[cfg(not(windows))]
+use linux_stubs::{admin_helper, cursor_blur, installer, snip};
+#[cfg(windows)]
 mod admin_helper;
 mod torrent_choice;
 mod state_api;
@@ -11,6 +22,7 @@ mod convert_ring;
 mod convert_table;
 mod convert_video;
 mod convert_video_helper;
+#[cfg(windows)]
 mod cursor_blur;
 mod convert_documents;
 mod aliases;
@@ -70,6 +82,7 @@ pub mod look;
 mod image_cache;
 pub mod video_thumb;
 mod video_thumb_helper;
+#[cfg(windows)]
 mod installer;
 mod open_rules_page;
 mod ops;
@@ -84,6 +97,7 @@ mod settings_merge;
 mod sidebar_groups;
 mod shellless;
 pub mod shell;
+#[cfg(windows)]
 mod snip;
 mod sftp_ask;
 mod shell_view;

@@ -11,6 +11,8 @@
 //! highlight is one capsule that glides from row to row.
 
 use std::cell::RefCell;
+#[cfg(not(windows))]
+use crate::gpui_windows_shim as gpui_windows;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;

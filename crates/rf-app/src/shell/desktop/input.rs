@@ -12,6 +12,8 @@
 //! because the window holds the mouse from the press and the pointer may be anywhere.
 
 use std::path::PathBuf;
+#[cfg(not(windows))]
+use crate::gpui_windows_shim as gpui_windows;
 
 use gpui_kit::*;
 use rf_core::desktop::items::{ItemId, Origin};

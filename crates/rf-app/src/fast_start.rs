@@ -12,6 +12,8 @@
 //! start therefore opens on the card, as every start did before.
 
 use std::path::PathBuf;
+#[cfg(not(windows))]
+use crate::gpui_windows_shim as gpui_windows;
 
 /// A device that took this long to make is worth not waiting for.
 const SLOW_DEVICE_MS: u32 = 60;

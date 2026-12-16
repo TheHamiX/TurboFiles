@@ -61,6 +61,9 @@ gpui-pre-windows = "0.3.11"
 windows-registry = "0.6"
 windows.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rf-linux = { path = "../rf-linux" }
+
 [dev-dependencies]
 png = "0.18"
 flate2.workspace = true

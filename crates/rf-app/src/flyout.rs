@@ -6,6 +6,8 @@
 //! liquid look; until the glass runs, and for good if it fails, it paints a plain panel fill.
 
 use std::rc::Rc;
+#[cfg(not(windows))]
+use crate::gpui_windows_shim as gpui_windows;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::v_flex;

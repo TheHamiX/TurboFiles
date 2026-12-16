@@ -2,6 +2,8 @@
 //! Work runs on its own thread; progress is throttled before it reaches the UI.
 
 use crate::t;
+#[cfg(not(windows))]
+use crate::gpui_windows_shim as gpui_windows;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

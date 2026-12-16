@@ -2,6 +2,8 @@
 //! sidebar, active tab content, status bar.
 
 use crate::t;
+#[cfg(not(windows))]
+use crate::gpui_windows_shim as gpui_windows;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName as L;

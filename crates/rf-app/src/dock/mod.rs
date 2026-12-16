@@ -39,6 +39,15 @@
 //! click commands (`actions.rs`). The rectangles, the hover animation, the click decision, the clock, the weather parsing and the
 //! full-screen decision are pure and tested in `rf_win::dock` / `rf_win::weather`.
 
+pub(crate) mod parts;
+pub(crate) mod parts_status;
+pub mod size_pref;
+
+#[cfg(not(windows))]
+pub use crate::linux_stubs::dock_api::*;
+
+#[cfg(windows)]
+mod win_impl {
 pub mod actions;
 mod app_menu;
 mod backdrop;
@@ -80,15 +89,12 @@ mod notif_model;
 mod notif_state;
 mod notif_view;
 pub(crate) mod own_pins;
-pub(crate) mod parts;
-pub(crate) mod parts_status;
 mod panel;
 pub(crate) mod panel_parts;
 mod plan;
 mod popup_win;
 mod reorder;
 mod right;
-pub mod size_pref;
 pub mod cc_card;
 pub mod status_card;
 pub(crate) mod side_card;
@@ -205,3 +211,6 @@ pub fn focus_tray_strip(cx: &mut App) -> bool {
 pub fn is_fullscreen(cx: &App) -> bool {
     host::any_fullscreen(cx)
 }
+}
+#[cfg(windows)]
+pub use win_impl::*;

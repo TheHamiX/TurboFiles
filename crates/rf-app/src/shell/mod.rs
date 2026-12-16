@@ -19,34 +19,56 @@
 //!   desktop cover, the media-key window and the work-area keeper, and every way the process ends writes `shell host exits: <reason>`.
 //!   docs/design/shell-host.md, "While it runs".
 
-pub mod autoplay;
-pub mod cover;
 pub mod desktop;
+
+#[cfg(not(windows))]
+pub use crate::linux_stubs::shell_api::*;
+
+#[cfg(windows)]
+pub mod autoplay;
+#[cfg(windows)]
+pub mod cover;
+#[cfg(windows)]
 pub mod exits;
+#[cfg(windows)]
 pub mod keylayer;
+#[cfg(windows)]
 pub mod live;
+#[cfg(windows)]
 pub mod lost_guard;
+#[cfg(windows)]
 pub mod probe;
+#[cfg(windows)]
 pub mod startup;
+#[cfg(windows)]
 pub mod theme;
+#[cfg(windows)]
 pub mod timing;
+#[cfg(windows)]
 pub mod switcher;
+#[cfg(windows)]
 pub mod trayhost;
+#[cfg(windows)]
 pub mod taskbar_hide;
 
+#[cfg(windows)]
 use std::sync::OnceLock;
 
+#[cfg(windows)]
 pub use rf_win::shellhost::ShellMode;
 
 /// The command-line argument that makes this process the shell host (the same process as `--dock`).
+#[cfg(windows)]
 pub const ARG: &str = "--shell";
 
 /// Whether the first command-line word makes the process the dock / shell host.
+#[cfg(windows)]
 pub fn is_host_arg(first: Option<&str>) -> bool {
     matches!(first, Some(crate::dock::ARG) | Some(ARG))
 }
 
 /// What the shell host found out about itself at its start.
+#[cfg(windows)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostInfo {
     /// What the look at the shell window said.
@@ -55,9 +77,11 @@ pub struct HostInfo {
     pub requested: Option<ShellMode>,
 }
 
+#[cfg(windows)]
 static HOST: OnceLock<HostInfo> = OnceLock::new();
 
 /// `--mode beside|shell` in a command line (after the program name), if there is one that is understood.
+#[cfg(windows)]
 pub fn requested_mode(args: &[String]) -> Option<ShellMode> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -72,6 +96,7 @@ pub fn requested_mode(args: &[String]) -> Option<ShellMode> {
 }
 
 /// Called once by the host at its start: looks at the shell window (read-only), logs what it found and remembers it.
+#[cfg(windows)]
 pub fn note_host_start(args: &[String]) -> HostInfo {
     let info = HostInfo { mode: rf_win::shellhost::mode::detect(), requested: requested_mode(args) };
     if info.requested.is_some_and(|r| r != info.mode) {
@@ -85,11 +110,12 @@ pub fn note_host_start(args: &[String]) -> HostInfo {
 
 /// The mode the host runs in NOW: what it found at its start, kept up to date while it runs (`None` before it has started, and in
 /// processes that are not the host).
+#[cfg(windows)]
 pub fn mode() -> Option<ShellMode> {
     live::current().or_else(|| HOST.get().map(|h| h.mode))
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 

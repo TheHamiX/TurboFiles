@@ -1,6 +1,8 @@
 //! Persistent user settings (%APPDATA%\rustyfiles\settings.toml) as a GPUI global.
 
 use std::path::PathBuf;
+#[cfg(not(windows))]
+use crate::gpui_windows_shim as gpui_windows;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
