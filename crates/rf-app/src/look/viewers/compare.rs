@@ -487,7 +487,7 @@ impl CompareView {
         // DirectLook's settings are a global of its own process; rustyfiles' preview pane read them when it made the view (issue 1915)
         let Some(s) = self.settings.as_ref().or_else(|| cx.try_global::<LookSettings>()) else { return div().into_any_element() };
         let font_size = s.look_text_font_size.clamp(6.0, 72.0);
-        let font: SharedString = if s.look_text_font.trim().is_empty() { "Cascadia Mono".into() } else { s.look_text_font.clone().into() };
+        let font: SharedString = if s.look_text_font.trim().is_empty() { crate::settings::mono_font(cx) } else { s.look_text_font.clone().into() };
         let row_h = px((font_size * 1.45).round());
         let lines = t.left.lines.len().max(t.right.lines.len()).max(1);
         let digits = (lines as f64).log10().floor() as usize + 1;
@@ -667,7 +667,8 @@ impl CompareView {
                 tool_button("cmp-next-byte", L::ChevronDown, t!("Sonraki fark (↓)").into(), has && !b.last, p)
                     .on_click(cx.listener(|v, _, _, cx| v.next_difference(cx))),
             );
-        let mono = || div().font_family("Cascadia Mono").text_size(px(13.));
+        let mono_family = crate::settings::mono_font(cx);
+        let mono = move || div().font_family(mono_family.clone()).text_size(px(13.));
         let (text_c, dim_c, faint_c) = (p.text, p.text_secondary, p.text_tertiary);
         let w = Washes::of(p);
         let names = h_flex()

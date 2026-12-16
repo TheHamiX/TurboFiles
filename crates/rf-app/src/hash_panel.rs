@@ -349,7 +349,7 @@ impl Render for HashPanel {
                         Some(v) => div()
                             .w_full()
                             .text_xs()
-                            .font_family("Consolas")
+                            .font_family(crate::settings::mono_font(cx))
                             .text_color(p.text)
                             .child(v.clone())
                             .into_any_element(),
@@ -373,7 +373,7 @@ impl Render for HashPanel {
                     // where a pasted hash differs: its characters, the different ones in red, missing ones as a faint dot
                     .when(verdict == Some(false), |c| {
                         let marks = diff_marks(value.as_deref().unwrap_or_default(), &typed);
-                        c.child(h_flex().flex_wrap().text_xs().font_family("Consolas").children(marks.into_iter().map(|(ch, differs)| {
+                        c.child(h_flex().flex_wrap().text_xs().font_family(crate::settings::mono_font(cx)).children(marks.into_iter().map(|(ch, differs)| {
                             let shown = ch.map_or_else(|| "·".to_string(), |c| c.to_string());
                             div().child(shown).text_color(match (ch, differs) {
                                 (None, _) => p.text_tertiary,

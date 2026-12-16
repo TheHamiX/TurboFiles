@@ -142,7 +142,8 @@ impl Render for HexView {
             Some(codec) => format!("{note} · {}", t!("ham {codec} video akışı: kabı yok, bu yüzden oynatılamıyor").replace("{codec}", codec)),
             None => note,
         };
-        let mono = || div().font_family("Cascadia Mono").text_size(px(13.));
+        let mono_family = crate::settings::mono_font(cx);
+        let mono = move || div().font_family(mono_family.clone()).text_size(px(13.));
         let (text_c, dim_c, faint_c) = (p.text, p.text_secondary, p.text_tertiary);
         let head = h_flex()
             .px_4()

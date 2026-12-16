@@ -3211,6 +3211,86 @@ pub fn follow_system_appearance(cx: &mut App) {
     }
 }
 
+#[cfg(not(windows))]
+fn query_fc_match(pattern: &str) -> Option<String> {
+    let out = std::process::Command::new("fc-match")
+        .args(["-f", "%{family}", pattern])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.split(',').map(str::trim).find(|s| !s.is_empty()).map(str::to_string)
+}
+
+#[cfg(not(windows))]
+fn pick_font_from(available: &[String], preferred: &[&str], fc_query: &str, fallback: &str) -> String {
+    let mut candidates: Vec<String> = Vec::with_capacity(preferred.len() + 1);
+    if let Some(fc) = query_fc_match(fc_query) {
+        candidates.push(fc);
+    }
+    for &p in preferred {
+        candidates.push(p.to_string());
+    }
+    for cand in candidates {
+        if let Some(found) = available.iter().find(|a| a.eq_ignore_ascii_case(&cand)) {
+            return found.clone();
+        }
+    }
+    available
+        .iter()
+        .find(|f| {
+            let t = f.trim();
+            !t.is_empty() && !t.starts_with('.') && !t.starts_with('@') && !t.to_ascii_lowercase().contains("emoji")
+        })
+        .cloned()
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+#[cfg(not(windows))]
+fn linux_ui_font(available: &[String]) -> String {
+    static UI_FONT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    UI_FONT
+        .get_or_init(|| {
+            pick_font_from(
+                available,
+                &["Adwaita Sans", "Inter", "Noto Sans", "Cantarell", "Ubuntu", "Liberation Sans", "DejaVu Sans"],
+                "sans-serif",
+                "Noto Sans",
+            )
+        })
+        .clone()
+}
+
+#[cfg(not(windows))]
+fn linux_mono_font(available: &[String]) -> String {
+    static MONO_FONT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MONO_FONT
+        .get_or_init(|| {
+            pick_font_from(
+                available,
+                &["Adwaita Mono", "JetBrains Mono", "Noto Sans Mono", "Liberation Mono", "DejaVu Sans Mono", "Ubuntu Mono"],
+                "monospace",
+                "Noto Sans Mono",
+            )
+        })
+        .clone()
+}
+
+pub fn mono_font(cx: &App) -> gpui::SharedString {
+    #[cfg(windows)]
+    {
+        let _ = cx;
+        "Cascadia Mono".into()
+    }
+    #[cfg(not(windows))]
+    {
+        gpui_kit::component::theme::Theme::global(cx).mono_font_family.clone()
+    }
+}
+
 /// Keeps gpui-component widgets (inputs, menus) in the same light/dark mode as our palette.
 pub fn apply_component_theme(cx: &mut App) {
     use gpui_kit::component::theme::{Theme, ThemeMode};
@@ -3250,14 +3330,38 @@ pub fn apply_component_theme(cx: &mut App) {
         let s = cx.global::<Settings>();
         s.windows_file_explorer_theme && s.explorer_metrics
     };
-    if let Some(f) = cx.global::<Settings>().font.clone() {
-        Theme::update(cx, |t| t.font_family = f.into());
-    } else if explorer_font {
-        // with Explorer's measures, its typeface too: the classic File Explorer writes in Segoe UI, not in Windows 11's Segoe UI
-        // Variable (other shapes, side by side)
-        Theme::update(cx, |t| t.font_family = "Segoe UI".into());
-    } else if std::path::Path::new(r"C:\Windows\Fonts\SegUIVar.ttf").exists() {
-        Theme::update(cx, |t| t.font_family = "Segoe UI Variable Text".into());
+    #[cfg(windows)]
+    {
+        if let Some(f) = cx.global::<Settings>().font.clone() {
+            Theme::update(cx, |t| t.font_family = f.into());
+        } else if explorer_font {
+            // with Explorer's measures, its typeface too: the classic File Explorer writes in Segoe UI, not in Windows 11's Segoe UI
+            // Variable (other shapes, side by side)
+            Theme::update(cx, |t| t.font_family = "Segoe UI".into());
+        } else if std::path::Path::new(r"C:\Windows\Fonts\SegUIVar.ttf").exists() {
+            Theme::update(cx, |t| t.font_family = "Segoe UI Variable Text".into());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let available = cx.text_system().all_font_names();
+        let ui_default = linux_ui_font(&available);
+        let mono_default = linux_mono_font(&available);
+        let chosen_ui = if let Some(f) = cx.global::<Settings>().font.clone()
+            && available.iter().any(|a| a.eq_ignore_ascii_case(&f))
+        {
+            f
+        } else if explorer_font
+            && let Some(segoe) = available.iter().find(|a| a.eq_ignore_ascii_case("Segoe UI"))
+        {
+            segoe.clone()
+        } else {
+            ui_default
+        };
+        Theme::update(cx, |t| {
+            t.font_family = chosen_ui.into();
+            t.mono_font_family = mono_default.into();
+        });
     }
 }
 

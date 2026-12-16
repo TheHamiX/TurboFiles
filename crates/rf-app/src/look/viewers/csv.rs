@@ -133,7 +133,7 @@ impl Viewer for CsvViewer {
         }
         Prepared::new((1000.0, 700.0), super::file_name(&f.path))
     }
-    fn render(&mut self, window: &mut Window, _cx: &mut App) -> AnyElement {
+    fn render(&mut self, window: &mut Window, cx: &mut App) -> AnyElement {
         let p = crate::theme::Palette::for_window(window);
         let Some(t) = &self.table else {
             return div().size_full().p_4().text_color(p.danger).child(self.error.clone().unwrap_or_default()).into_any_element();
@@ -199,7 +199,7 @@ impl Viewer for CsvViewer {
             .bg(p.content_bg)
             .text_color(p.text)
             .text_sm()
-            .font_family("Cascadia Mono")
+            .font_family(crate::settings::mono_font(cx))
             .child(div().flex().flex_col().w(px(total)).h_full().children(header).child(list))
             .into_any_element()
     }
