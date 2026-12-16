@@ -2,6 +2,11 @@
 //! grouped like Explorer's taskbar, live. An ordinary window: it doesn't reserve screen space
 //! and doesn't touch Explorer's taskbar (phase 2 of notes/design: görev çubuğu).
 
+#[cfg(not(windows))]
+pub fn open(_cx: &mut gpui_kit::App) {}
+
+#[cfg(windows)]
+mod win_impl {
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -187,3 +192,6 @@ impl Render for BarPreview {
         div().size_full().text_color(p.text).child(row)
     }
 }
+}
+#[cfg(windows)]
+pub use win_impl::open;

@@ -7,11 +7,42 @@
 use std::path::Path;
 
 use rustdecoder::mp4::Codec;
-use rustdecoder::window::{Placement, VideoWindow, WindowOptions, WindowState};
+#[cfg(windows)]
+use rustdecoder::window::{Placement, VideoWindow, WindowOptions};
+#[cfg(windows)]
+pub use rustdecoder::window::{WindowEvent, WindowState};
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, Default)]
+pub struct WindowState {
+    pub position: f64,
+    pub duration: f64,
+    pub playing: bool,
+    pub ended: bool,
+    pub video_size: (u32, u32),
+}
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, Copy)]
+pub enum WindowEvent {
+    Click,
+    DoubleClick,
+    Wheel(i32),
+    MouseMove,
+    Leave,
+    Closed,
+}
 
 /// The route is on only when `RUSTYFILES_RUSTDECODER=1`.
 pub fn enabled() -> bool {
-    std::env::var("RUSTYFILES_RUSTDECODER").is_ok_and(|v| v == "1")
+    #[cfg(windows)]
+    {
+        std::env::var("RUSTYFILES_RUSTDECODER").is_ok_and(|v| v == "1")
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// What the container says about a file rustdecoder might play.
@@ -43,7 +74,10 @@ pub fn probe(path: &Path) -> Option<Probe> {
         _ if &t.fourcc == b"mpg2" => "MPEG-2",
         _ => return None,
     };
+    #[cfg(windows)]
     let (w, h) = rustdecoder::present::rotated_size(t.width, t.height, t.rotation);
+    #[cfg(not(windows))]
+    let (w, h) = if t.rotation % 180 == 90 { (t.height, t.width) } else { (t.width, t.height) };
     Some(Probe { width: w, height: h, codec })
 }
 
@@ -58,9 +92,11 @@ pub struct Settings {
 /// A playing video in its popup. Dropping hides the window at once and takes it down on another
 /// thread (joining the render thread can take a few milliseconds).
 pub struct RdVideo {
+    #[cfg(windows)]
     win: Option<VideoWindow>,
 }
 
+#[cfg(windows)]
 impl RdVideo {
     /// Opens `path` into a popup owned by `owner` (an HWND) at `rect` (left, top, right, bottom,
     /// screen pixels). Blocks while the decoder and the audio device start: run it off the UI
@@ -111,11 +147,27 @@ impl RdVideo {
         self.w().set_rect(rect[0], rect[1], (rect[2] - rect[0]).max(1) as u32, (rect[3] - rect[1]).max(1) as u32);
     }
 
-    pub fn take_events(&self) -> Vec<rustdecoder::window::WindowEvent> {
+    pub fn take_events(&self) -> Vec<WindowEvent> {
         self.w().take_events()
     }
 }
 
+#[cfg(not(windows))]
+impl RdVideo {
+    pub fn open(_path: &Path, _owner: isize, _rect: [i32; 4], _s: &Settings) -> Result<RdVideo, String> {
+        Err("rustdecoder window is Windows-only".into())
+    }
+    pub fn state(&self) -> WindowState { WindowState::default() }
+    pub fn toggle(&self) {}
+    pub fn seek_fraction(&self, _f: f64) {}
+    pub fn set_volume(&self, _v: f32) {}
+    pub fn set_muted(&self, _m: bool) {}
+    pub fn set_looping(&self, _l: bool) {}
+    pub fn reposition(&self, _rect: [i32; 4]) {}
+    pub fn take_events(&self) -> Vec<WindowEvent> { Vec::new() }
+}
+
+#[cfg(windows)]
 impl Drop for RdVideo {
     fn drop(&mut self) {
         if let Some(w) = self.win.take() {

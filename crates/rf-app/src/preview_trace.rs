@@ -40,12 +40,17 @@ pub fn mark(text: &str) {
 
 /// (idle, kernel + user) CPU time of the whole machine, in 100 ns units.
 fn cpu_times() -> Option<(u64, u64)> {
-    use windows::Win32::Foundation::FILETIME;
-    use windows::Win32::System::Threading::GetSystemTimes;
-    let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
-    unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).ok()? };
-    let n = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
-    Some((n(idle), n(kernel) + n(user)))
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::GetSystemTimes;
+        let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+        unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).ok()? };
+        let n = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+        return Some((n(idle), n(kernel) + n(user)));
+    }
+    #[cfg(not(windows))]
+    None
 }
 
 /// How busy the whole machine was between two readings of `cpu_times`, in percent.
@@ -62,19 +67,24 @@ pub fn process_facts(what: &str) {
     if !on() {
         return;
     }
-    use windows::Win32::System::Threading::{
-        GetCurrentProcess, GetPriorityClass, GetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling,
-    };
-    unsafe {
-        let me = GetCurrentProcess();
-        let class = GetPriorityClass(me);
-        let mut st = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: 0, StateMask: 0 };
-        let ok = GetProcessInformation(me, ProcessPowerThrottling, &mut st as *mut _ as *mut std::ffi::c_void, std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32).is_ok();
-        mark(&format!(
-            "{what}: process priority class 0x{class:x} (0x20 normal, 0x4000 below normal, 0x40 idle), power throttling control 0x{:x} state 0x{:x} (asked ok: {ok})",
-            st.ControlMask, st.StateMask
-        ));
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, GetPriorityClass, GetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling,
+        };
+        unsafe {
+            let me = GetCurrentProcess();
+            let class = GetPriorityClass(me);
+            let mut st = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: 0, StateMask: 0 };
+            let ok = GetProcessInformation(me, ProcessPowerThrottling, &mut st as *mut _ as *mut std::ffi::c_void, std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32).is_ok();
+            mark(&format!(
+                "{what}: process priority class 0x{class:x} (0x20 normal, 0x4000 below normal, 0x40 idle), power throttling control 0x{:x} state 0x{:x} (asked ok: {ok})",
+                st.ControlMask, st.StateMask
+            ));
+        }
     }
+    #[cfg(not(windows))]
+    let _ = what;
 }
 
 /// What the pane has done for the current target.

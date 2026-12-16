@@ -99,18 +99,34 @@ fn read_u32(r: &mut impl Read) -> io::Result<u32> {
 }
 
 pub fn write_request(w: &mut impl Write, path: &Path, size: u32) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if wide.is_empty() || wide.len() > MAX_PATH_UNITS {
-        return Err(bad("path length"));
-    }
-    let mut buf = Vec::with_capacity(12 + wide.len() * 2);
+    #[cfg(windows)]
+    let (units, len) = {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.is_empty() || wide.len() > MAX_PATH_UNITS {
+            return Err(bad("path length"));
+        }
+        let n = wide.len() as u32;
+        let mut bytes = Vec::with_capacity(wide.len() * 2);
+        for u in &wide {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        (bytes, n)
+    };
+    #[cfg(unix)]
+    let (units, len) = {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = path.as_os_str().as_bytes();
+        if raw.is_empty() || raw.len() > MAX_PATH_UNITS {
+            return Err(bad("path length"));
+        }
+        (raw.to_vec(), raw.len() as u32)
+    };
+    let mut buf = Vec::with_capacity(12 + units.len());
     buf.extend_from_slice(REQUEST_MAGIC);
     buf.extend_from_slice(&size.to_le_bytes());
-    buf.extend_from_slice(&(wide.len() as u32).to_le_bytes());
-    for u in &wide {
-        buf.extend_from_slice(&u.to_le_bytes());
-    }
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(&units);
     // (one write: a request is never seen half sent by a reader that looks at the pipe in between)
     w.write_all(&buf)?;
     w.flush()
@@ -118,7 +134,6 @@ pub fn write_request(w: &mut impl Write, path: &Path, size: u32) -> io::Result<(
 
 /// Reads one request; `Ok(None)` when the input ended cleanly before a request began.
 pub fn read_request(r: &mut impl Read) -> io::Result<Option<(PathBuf, u32)>> {
-    use std::os::windows::ffi::OsStringExt;
     let mut magic = [0u8; 4];
     // (a clean end is no byte at all; a cut inside the magic is an error)
     let mut got = 0;
@@ -137,13 +152,28 @@ pub fn read_request(r: &mut impl Read) -> io::Result<Option<(PathBuf, u32)>> {
     if n == 0 || n > MAX_PATH_UNITS {
         return Err(bad("path length"));
     }
-    let mut raw = Vec::new();
-    r.take(n as u64 * 2).read_to_end(&mut raw)?;
-    if raw.len() != n * 2 {
-        return Err(io::ErrorKind::UnexpectedEof.into());
-    }
-    let wide: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-    Ok(Some((PathBuf::from(std::ffi::OsString::from_wide(&wide)), size)))
+    #[cfg(windows)]
+    let path = {
+        use std::os::windows::ffi::OsStringExt;
+        let mut raw = Vec::new();
+        r.take(n as u64 * 2).read_to_end(&mut raw)?;
+        if raw.len() != n * 2 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let wide: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        PathBuf::from(std::ffi::OsString::from_wide(&wide))
+    };
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStringExt;
+        let mut raw = Vec::new();
+        r.take(n as u64).read_to_end(&mut raw)?;
+        if raw.len() != n {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        PathBuf::from(std::ffi::OsString::from_vec(raw))
+    };
+    Ok(Some((path, size)))
 }
 
 pub fn write_reply(w: &mut impl Write, pic: Option<&Bgra>) -> io::Result<()> {
@@ -345,20 +375,22 @@ pub fn set_helper_exe(path: PathBuf) {
 
 /// Starts `rustyfiles.exe --thumb-helper` with its input and output piped to us.
 fn spawn_helper() -> io::Result<Conn> {
-    use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let exe = match HELPER_EXE.get() {
         Some(p) => p.clone(),
         None => std::env::current_exe()?,
     };
-    let mut child = Command::new(exe)
-        .arg(crate::video_thumb_helper::ARG)
+    let mut cmd = Command::new(exe);
+    cmd.arg(crate::video_thumb_helper::ARG)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()?;
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn()?;
     let (stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
         (Some(i), Some(o)) => (i, o),
         _ => {

@@ -9,6 +9,15 @@
 //!
 //! Everything here may block (`SendMessageTimeoutW`, process start): the callers never wait on the UI thread.
 
+#[cfg(not(windows))]
+pub fn toggle(_path: &std::path::Path) -> bool { false }
+#[cfg(not(windows))]
+pub fn space(_path: std::path::PathBuf) {}
+#[cfg(not(windows))]
+pub fn selection_is(_path: &std::path::Path) {}
+
+#[cfg(windows)]
+mod win_impl {
 use std::borrow::Cow;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -292,3 +301,6 @@ mod tests {
         println!("toggle -> {}, visible {}", toggle(&p), is_visible());
     }
 }
+}
+#[cfg(windows)]
+pub use win_impl::{selection_is, space, toggle};

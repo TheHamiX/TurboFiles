@@ -1,6 +1,5 @@
 //! No-op `gpui_windows` shim for non-Windows builds (Linux / macOS).
 
-use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 pub static KEEP_ACTIVE_LOOK: AtomicBool = AtomicBool::new(false);
@@ -9,6 +8,7 @@ pub static SMOOTH_SCROLL: AtomicBool = AtomicBool::new(true);
 pub fn set_frame_dark(_dark: bool) {}
 
 pub mod dnd_hint {
+    use std::path::PathBuf;
     pub const NONE: u32 = 0;
     pub const COPY: u32 = 1;
     pub const MOVE: u32 = 2;

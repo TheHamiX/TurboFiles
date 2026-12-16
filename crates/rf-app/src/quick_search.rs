@@ -1493,11 +1493,15 @@ impl QuickSearch {
         let wid = window.window_handle().window_id();
         let me_hwnd = crate::look::window::hwnd_of(window);
         let query = self.input.read(cx).value().to_string();
-        let ui_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
-        unsafe {
+        #[cfg(windows)]
+        let ui_thread = unsafe {
+            let tid = windows::Win32::System::Threading::GetCurrentThreadId();
             // Release GPUI's mouse capture so the Windows shell OLE drag loop can take over.
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
-        }
+            tid
+        };
+        #[cfg(not(windows))]
+        let ui_thread = 0u32;
         rf_win::dnd::drag_asked();
         let (tx, rx) = futures::channel::oneshot::channel::<Result<u32, String>>();
         let path = press.path;
@@ -1573,19 +1577,26 @@ fn should_close_after_drag(effect: u32, me: isize, front: isize) -> bool {
 
 /// The class and the program of a window, for the log: "Chrome_WidgetWin_1 of chrome.exe".
 fn window_owner(hwnd: isize) -> String {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowThreadProcessId};
-    if hwnd == 0 {
-        return "no window".into();
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowThreadProcessId};
+        if hwnd == 0 {
+            return "no window".into();
+        }
+        let h = HWND(hwnd as *mut _);
+        let mut buf = [0u16; 128];
+        let n = unsafe { GetClassNameW(h, &mut buf) }.max(0) as usize;
+        let class = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        let exe = rf_win::switcher::source::exe_of(pid).and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned())).unwrap_or_else(|| format!("pid {pid}"));
+        return format!("{class} of {exe}");
     }
-    let h = HWND(hwnd as *mut _);
-    let mut buf = [0u16; 128];
-    let n = unsafe { GetClassNameW(h, &mut buf) }.max(0) as usize;
-    let class = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-    let exe = rf_win::switcher::source::exe_of(pid).and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned())).unwrap_or_else(|| format!("pid {pid}"));
-    format!("{class} of {exe}")
+    #[cfg(not(windows))]
+    {
+        if hwnd == 0 { "no window".into() } else { format!("window {hwnd}") }
+    }
 }
 
 fn close_later<T>(cx: &mut Context<T>) {

@@ -191,13 +191,26 @@ fn match_tag(tag: &str) -> Lang {
 
 /// The Windows UI language's best translation (English when there is none).
 fn system_lang() -> Lang {
-    use windows::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
-    let mut buf = [0u16; 85];
-    let n = unsafe { LCIDToLocaleName(GetUserDefaultUILanguage() as u32, Some(&mut buf), 0) };
-    if n <= 1 {
-        return Lang::En;
+    #[cfg(windows)]
+    {
+        use windows::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
+        let mut buf = [0u16; 85];
+        let n = unsafe { LCIDToLocaleName(GetUserDefaultUILanguage() as u32, Some(&mut buf), 0) };
+        if n <= 1 {
+            return Lang::En;
+        }
+        return match_tag(&String::from_utf16_lossy(&buf[..n as usize - 1]));
     }
-    match_tag(&String::from_utf16_lossy(&buf[..n as usize - 1]))
+    #[cfg(not(windows))]
+    {
+        let raw = std::env::var("LC_ALL").or_else(|_| std::env::var("LC_MESSAGES")).or_else(|_| std::env::var("LANG")).unwrap_or_default();
+        let tag = raw.split('.').next().unwrap_or("").replace('_', "-");
+        if tag.is_empty() || tag == "C" || tag == "POSIX" {
+            Lang::En
+        } else {
+            match_tag(&tag)
+        }
+    }
 }
 
 // 0 = Tr, 1 = En, 2 + i = LOCALES[i] (resolved; never System).

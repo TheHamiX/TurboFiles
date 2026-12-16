@@ -85,13 +85,18 @@ fn start(exe: &Path) -> bool {
 /// The Store package is installed for this user (its key in the package repository). Asking Explorer for a package that is not
 /// there would show the user an error window.
 fn store_installed() -> bool {
-    let family = STORE_AUMID.split('!').next().unwrap_or_default();
-    let (name, publisher) = family.split_once('_').unwrap_or((family, ""));
-    let Ok(packages) = windows_registry::CURRENT_USER.open(r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages")
-    else {
-        return false;
-    };
-    packages.keys().is_ok_and(|mut keys| keys.any(|k| k.starts_with(name) && k.ends_with(publisher)))
+    #[cfg(windows)]
+    {
+        let family = STORE_AUMID.split('!').next().unwrap_or_default();
+        let (name, publisher) = family.split_once('_').unwrap_or((family, ""));
+        let Ok(packages) = windows_registry::CURRENT_USER.open(r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages")
+        else {
+            return false;
+        };
+        return packages.keys().is_ok_and(|mut keys| keys.any(|k| k.starts_with(name) && k.ends_with(publisher)));
+    }
+    #[cfg(not(windows))]
+    false
 }
 
 /// Space: QuickLook opens `path`, or closes the preview of it. Starts QuickLook when it is not running; false when it could not be

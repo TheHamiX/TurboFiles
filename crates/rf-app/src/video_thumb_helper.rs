@@ -20,7 +20,10 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
 use rf_win::thumbs::Bgra;
+#[cfg(windows)]
 use rustdecoder::present::{Colorimetry, Converter, Params, Source};
+#[cfg(not(windows))]
+struct Converter;
 
 pub const ARG: &str = "--thumb-helper";
 
@@ -83,6 +86,7 @@ fn allowed(path: &Path) -> bool {
 }
 
 /// Opens the file, decodes its first picture and makes the thumbnail on the GPU.
+#[cfg(windows)]
 fn make(converters: &mut HashMap<usize, Converter>, path: &Path, size: u32) -> Option<Bgra> {
     // (only the start of a Matroska file is indexed: its whole table of a long film took over 5 s, issue 2116)
     let mut dec = rustdecoder::mkv::with_head_only(|| rustdecoder::VideoDecoder::open(path)).ok()?;
@@ -116,21 +120,30 @@ fn make(converters: &mut HashMap<usize, Converter>, path: &Path, size: u32) -> O
     Some(Bgra { width: w, height: h, data })
 }
 
+#[cfg(not(windows))]
+fn make(_converters: &mut HashMap<usize, Converter>, _path: &Path, _size: u32) -> Option<Bgra> {
+    None
+}
+
 /// This process's CPU priority below normal (see `run`). Nothing happens when Windows refuses. `RUSTYFILES_VIDEO_PRIORITY` =
 /// `normal` or `background` (Windows' background mode) instead, for measuring the choice.
 fn lower_priority() {
-    use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, PROCESS_MODE_BACKGROUND_BEGIN, SetPriorityClass};
-    let how = std::env::var("RUSTYFILES_VIDEO_PRIORITY").unwrap_or_default();
-    unsafe {
-        let _ = match how.trim() {
-            "normal" => return,
-            "background" => SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN),
-            _ => SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS),
-        };
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, PROCESS_MODE_BACKGROUND_BEGIN, SetPriorityClass};
+        let how = std::env::var("RUSTYFILES_VIDEO_PRIORITY").unwrap_or_default();
+        unsafe {
+            let _ = match how.trim() {
+                "normal" => return,
+                "background" => SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN),
+                _ => SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS),
+            };
+        }
     }
 }
 
 /// The lowest GPU scheduling priority (-7) for `device`'s work: the desktop's compositor and the game in front are served first.
+#[cfg(windows)]
 fn low_gpu_priority(device: &windows::Win32::Graphics::Direct3D11::ID3D11Device) {
     use windows::Win32::Graphics::Dxgi::IDXGIDevice;
     use windows::core::Interface;
