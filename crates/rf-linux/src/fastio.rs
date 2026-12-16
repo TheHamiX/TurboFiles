@@ -130,57 +130,78 @@ pub(crate) fn for_each_dirent_fd(fd: RawFd, f: &mut dyn FnMut(&CStr, u8) -> bool
     })
 }
 
-/// Reads all `(CString, d_type)` entries in `fd` via `getdents64`. Returns `Ok(None)` if cancelled.
-pub(crate) fn read_dir_entries(fd: RawFd, cancel: &dyn Fn() -> bool) -> io::Result<Option<Vec<(CString, u8)>>> {
-    let mut out = Vec::new();
-    let mut cancelled = false;
-    let mut buf = vec![0u8; DIRENT_BUF_LEN];
-    let reclen_off = std::mem::offset_of!(libc::dirent64, d_reclen);
-    let dtype_off = std::mem::offset_of!(libc::dirent64, d_type);
-    let dname_off = std::mem::offset_of!(libc::dirent64, d_name);
-
+pub(crate) fn open_file_at(dir_fd: RawFd, name: &CStr, flags: libc::c_int, mode: libc::mode_t) -> io::Result<OwnedFd> {
     loop {
-        if cancel() {
-            return Ok(None);
+        let fd = unsafe { libc::openat(dir_fd, name.as_ptr(), flags, mode as libc::c_uint) };
+        if fd >= 0 {
+            return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
         }
-        let nread = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf.as_mut_ptr(), buf.len()) };
-        if nread < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
             return Err(err);
         }
-        if nread == 0 {
-            break;
-        }
-        let nread = nread as usize;
-        let mut pos = 0usize;
-        while pos < nread {
-            let base = unsafe { buf.as_ptr().add(pos) };
-            let reclen = unsafe { ptr::read_unaligned(base.add(reclen_off) as *const u16) } as usize;
-            if reclen == 0 || pos + reclen > nread {
-                break;
-            }
-            let d_type = unsafe { *base.add(dtype_off) };
-            let name_ptr = unsafe { base.add(dname_off) as *const libc::c_char };
-            let c_name = unsafe { CStr::from_ptr(name_ptr) };
-            let bytes = c_name.to_bytes();
-            if bytes != b"." && bytes != b".." {
-                out.push((c_name.to_owned(), d_type));
-            }
-            pos += reclen;
-        }
-        if cancel() {
-            cancelled = true;
-            break;
-        }
+    }
+}
+
+pub(crate) fn statx_fd(fd: RawFd, mask: u32) -> io::Result<libc::statx> {
+    let mut stx = MaybeUninit::<libc::statx>::zeroed();
+    let flags = libc::AT_EMPTY_PATH | libc::AT_STATX_SYNC_AS_STAT;
+    let rc = unsafe { libc::statx(fd, c"".as_ptr(), flags, mask, stx.as_mut_ptr()) };
+    if rc == 0 {
+        Ok(unsafe { stx.assume_init() })
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Contiguous zero-copy arena of NUL-terminated filenames and `d_type` read from `getdents64`.
+pub(crate) struct DirentArena {
+    buf: Vec<u8>,
+    entries: Vec<(u32, u16, u8)>,
+}
+
+impl DirentArena {
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
     }
 
-    if cancelled {
+    pub(crate) fn get(&self, i: usize) -> (&CStr, u8) {
+        let (off, len, d_type) = self.entries[i];
+        let start = off as usize;
+        let slice = &self.buf[start..start + len as usize];
+        // SAFETY: every appended slice came directly from `CStr::to_bytes_with_nul()`.
+        let c_name = unsafe { CStr::from_bytes_with_nul_unchecked(slice) };
+        (c_name, d_type)
+    }
+}
+
+/// Reads all entries in `fd` into a single contiguous `DirentArena` using the thread-local
+/// 256 KiB kernel buffer (avoiding per-entry `CString` heap allocations). Returns `Ok(None)` if cancelled.
+pub(crate) fn read_dir_arena(fd: RawFd, cancel: &dyn Fn() -> bool) -> io::Result<Option<DirentArena>> {
+    if cancel() {
+        return Ok(None);
+    }
+    let mut arena = DirentArena {
+        buf: Vec::new(),
+        entries: Vec::new(),
+    };
+    let mut cancelled = false;
+    for_each_dirent_fd(fd, &mut |c_name, d_type| {
+        let with_nul = c_name.to_bytes_with_nul();
+        let Ok(off) = u32::try_from(arena.buf.len()) else { return false };
+        let Ok(len) = u16::try_from(with_nul.len()) else { return true };
+        arena.buf.extend_from_slice(with_nul);
+        arena.entries.push((off, len, d_type));
+        if arena.entries.len() & 1023 == 0 && cancel() {
+            cancelled = true;
+            return false;
+        }
+        true
+    })?;
+    if cancelled || cancel() {
         Ok(None)
     } else {
-        Ok(Some(out))
+        Ok(Some(arena))
     }
 }
 
@@ -407,12 +428,13 @@ mod tests {
         std::os::unix::fs::symlink("missing_target", d.join("broken_link")).unwrap();
 
         let fd = open_dir_fd(&d).unwrap();
-        let raw = read_dir_entries(fd.as_raw_fd(), &|| false).unwrap().unwrap();
-        assert_eq!(raw.len(), 6);
+        let arena = read_dir_arena(fd.as_raw_fd(), &|| false).unwrap().unwrap();
+        assert_eq!(arena.len(), 6);
 
         let mut entries = std::collections::HashMap::new();
-        for (c_name, dtype) in &raw {
-            let e = statx_entry_at(fd.as_raw_fd(), c_name, *dtype).unwrap();
+        for i in 0..arena.len() {
+            let (c_name, dtype) = arena.get(i);
+            let e = statx_entry_at(fd.as_raw_fd(), c_name, dtype).unwrap();
             entries.insert(e.name.clone(), e);
         }
 

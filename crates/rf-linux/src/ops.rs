@@ -4,8 +4,8 @@
 //! undo pairs in `tracker.results`, progress through `on_progress` and `bytes`, `Ok(false)` when
 //! cancelled, pause and speed limit honoured, and conflicts asked in one list through `tracker.ask`.
 
-use std::ffi::{CStr, CString, OsStr};
-use std::os::fd::{AsRawFd, RawFd};
+use std::ffi::{CStr, OsStr};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -180,6 +180,24 @@ impl<'a> SharedRun<'a> {
         }
     }
 
+    fn step_cstr(&self, c_name: &CStr) {
+        let total = self.total_items.load(Ordering::Relaxed).max(1);
+        let prev = self.done_items.fetch_add(1, Ordering::Relaxed);
+        let done = prev.saturating_add(1).min(total);
+        if total <= 32 || done == total {
+            let label = Some(c_name.to_string_lossy().into_owned());
+            (self.tracker.on_progress)(done, total, label);
+            return;
+        }
+        if let Ok(mut last) = self.progress_gate.try_lock()
+            && last.elapsed() >= Duration::from_millis(16)
+        {
+            *last = Instant::now();
+            let label = Some(c_name.to_string_lossy().into_owned());
+            (self.tracker.on_progress)(done, total, label);
+        }
+    }
+
     fn step(&self, name: &Path) {
         self.add_items(1, Some(name));
     }
@@ -341,6 +359,136 @@ fn copy_file(src: &Path, dst: &Path, run: &SharedRun) -> std::io::Result<bool> {
     }
 }
 
+struct DirJob {
+    src_dir: PathBuf,
+    dst_dir: PathBuf,
+    src_fd: OwnedFd,
+    dst_fd: OwnedFd,
+    arena: fastio::DirentArena,
+    dst_is_fresh: bool,
+}
+
+fn copy_file_at(job: &DirJob, entry_idx: usize, run: &SharedRun) -> std::io::Result<bool> {
+    let (c_name, d_type) = job.arena.get(entry_idx);
+    if d_type == libc::DT_REG && job.dst_is_fresh {
+        let src_raw = job.src_fd.as_raw_fd();
+        let dst_raw = job.dst_fd.as_raw_fd();
+        let in_fd = fastio::open_file_at(src_raw, c_name, libc::O_RDONLY | libc::O_CLOEXEC, 0)?;
+        let stx = fastio::statx_fd(in_fd.as_raw_fd(), fastio::STATX_COPY_MASK)?;
+        match fastio::open_file_at(
+            dst_raw,
+            c_name,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+            0o600,
+        ) {
+            Ok(out_fd) => {
+                let limit = run.tracker.limit.load(Ordering::Relaxed);
+                let res = fastio::fast_copy_fd(
+                    in_fd.as_raw_fd(),
+                    out_fd.as_raw_fd(),
+                    stx.stx_size,
+                    limit,
+                    &mut |n| run.add_bytes(n),
+                    &|| run.cancelled(),
+                );
+                match res {
+                    Ok(true) => {
+                        fastio::apply_fd_meta(out_fd.as_raw_fd(), &stx);
+                        return Ok(true);
+                    }
+                    Ok(false) => {
+                        drop(out_fd);
+                        unsafe {
+                            libc::unlinkat(dst_raw, c_name.as_ptr(), 0);
+                        }
+                        return Ok(false);
+                    }
+                    Err(e) => {
+                        drop(out_fd);
+                        unsafe {
+                            libc::unlinkat(dst_raw, c_name.as_ptr(), 0);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+
+    let name_os = OsStr::from_bytes(c_name.to_bytes());
+    let s_file = job.src_dir.join(name_os);
+    let d_file = job.dst_dir.join(name_os);
+    if d_file.is_dir() && std::fs::symlink_metadata(&s_file).is_ok_and(|m| !m.file_type().is_symlink()) {
+        std::fs::remove_dir_all(&d_file)?;
+    }
+    copy_file(&s_file, &d_file, run)
+}
+
+fn flush_copy_batch(jobs: &[DirJob], work_items: &[(u32, u32)], dst_root: &Path, run: &SharedRun) -> bool {
+    if work_items.is_empty() {
+        return true;
+    }
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let limit = run.tracker.limit.load(Ordering::Relaxed);
+    let workers = if limit > 0 || work_items.len() <= 2 {
+        1
+    } else {
+        crate::fastcopy::threads_for_kind(crate::fastcopy::kind_for(dst_root), cores).min(work_items.len())
+    };
+
+    if workers <= 1 {
+        for &(j_idx, e_idx) in work_items {
+            if run.cancelled() {
+                return false;
+            }
+            let job = &jobs[j_idx as usize];
+            let (c_name, _) = job.arena.get(e_idx as usize);
+            match copy_file_at(job, e_idx as usize, run) {
+                Ok(true) => run.step_cstr(c_name),
+                Ok(false) => return false,
+                Err(e) => {
+                    let s_file = job.src_dir.join(OsStr::from_bytes(c_name.to_bytes()));
+                    run.fail(&s_file, &e);
+                }
+            }
+        }
+        return true;
+    }
+
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let aborted = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                while !aborted.load(Ordering::Relaxed) {
+                    if run.cancelled() {
+                        aborted.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(j_idx, e_idx)) = work_items.get(idx) else { break };
+                    let job = &jobs[j_idx as usize];
+                    let (c_name, _) = job.arena.get(e_idx as usize);
+                    match copy_file_at(job, e_idx as usize, run) {
+                        Ok(true) => run.step_cstr(c_name),
+                        Ok(false) => {
+                            aborted.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        Err(e) => {
+                            let s_file = job.src_dir.join(OsStr::from_bytes(c_name.to_bytes()));
+                            run.fail(&s_file, &e);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    !aborted.load(Ordering::Relaxed)
+}
+
 /// Copies `src` (file or folder) to `dst`, merging into a folder that is there. `Ok(false)`: cancelled.
 fn copy_tree(src: &Path, dst: &Path, run: &SharedRun) -> bool {
     if run.cancelled() {
@@ -373,16 +521,17 @@ fn copy_tree(src: &Path, dst: &Path, run: &SharedRun) -> bool {
         };
     }
 
-    // Collect directories and files cleanly top-down so folders exist before parallel file copies.
+    const MAX_OPEN_JOBS: usize = 128;
     let mut dir_modes: Vec<(PathBuf, u32)> = Vec::new();
-    let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut stack: Vec<(PathBuf, PathBuf, u32)> = vec![(src.to_path_buf(), dst.to_path_buf(), md.mode() & 0o7777)];
+    let mut jobs: Vec<DirJob> = Vec::new();
+    let mut work_items: Vec<(u32, u32)> = Vec::new();
 
     while let Some((s_dir, d_dir, mode)) = stack.pop() {
         if run.cancelled() {
             return false;
         }
-        if !d_dir.is_dir() {
+        let dst_is_fresh = if !d_dir.is_dir() {
             if exists(&d_dir) {
                 if let Err(e) = std::fs::remove_file(&d_dir) {
                     run.fail(&d_dir, &e);
@@ -393,112 +542,84 @@ fn copy_tree(src: &Path, dst: &Path, run: &SharedRun) -> bool {
                 run.fail(&d_dir, &e);
                 continue;
             }
-        }
+            true
+        } else {
+            false
+        };
         dir_modes.push((d_dir.clone(), mode));
         run.step(&s_dir);
 
-        let Ok(fd) = fastio::open_dir_nofollow_path(&s_dir) else {
-            if let Err(e) = std::fs::read_dir(&s_dir) {
+        let src_fd = match fastio::open_dir_nofollow_path(&s_dir) {
+            Ok(fd) => fd,
+            Err(e) => {
                 run.fail(&s_dir, &e);
+                continue;
             }
-            continue;
         };
-        let raw_fd = fd.as_raw_fd();
-        let res = fastio::for_each_dirent_fd(raw_fd, &mut |c_name, d_type| {
+        let dst_fd = match fastio::open_dir_fd(&d_dir) {
+            Ok(fd) => fd,
+            Err(e) => {
+                run.fail(&d_dir, &e);
+                continue;
+            }
+        };
+        let arena = match fastio::read_dir_arena(src_fd.as_raw_fd(), &|| run.cancelled()) {
+            Ok(Some(a)) => a,
+            Ok(None) => return false,
+            Err(e) => {
+                run.fail(&s_dir, &e);
+                continue;
+            }
+        };
+
+        let job_idx = jobs.len() as u32;
+        let raw_fd = src_fd.as_raw_fd();
+        for i in 0..arena.len() {
+            let (c_name, d_type) = arena.get(i);
             let name_os = OsStr::from_bytes(c_name.to_bytes());
-            let s_child = s_dir.join(name_os);
-            let d_child = d_dir.join(name_os);
             match d_type {
                 libc::DT_DIR => {
                     let sub_mode = fastio::statx_at(raw_fd, c_name, false, libc::STATX_MODE)
                         .map_or(0o755, |s| (s.stx_mode as u32) & 0o7777);
-                    stack.push((s_child, d_child, sub_mode));
+                    stack.push((s_dir.join(name_os), d_dir.join(name_os), sub_mode));
                 }
                 libc::DT_REG | libc::DT_LNK => {
-                    files.push((s_child, d_child));
+                    work_items.push((job_idx, i as u32));
                 }
                 _ => {
-                    if let Ok(stx) = fastio::statx_at(raw_fd, c_name, false, fastio::STATX_COPY_MASK) {
-                        if (stx.stx_mode as libc::mode_t & libc::S_IFMT) == libc::S_IFDIR {
-                            stack.push((s_child, d_child, (stx.stx_mode as u32) & 0o7777));
-                        } else {
-                            files.push((s_child, d_child));
-                        }
+                    if let Ok(stx) = fastio::statx_at(raw_fd, c_name, false, fastio::STATX_COPY_MASK)
+                        && (stx.stx_mode as libc::mode_t & libc::S_IFMT) == libc::S_IFDIR
+                    {
+                        stack.push((s_dir.join(name_os), d_dir.join(name_os), (stx.stx_mode as u32) & 0o7777));
                     } else {
-                        files.push((s_child, d_child));
+                        work_items.push((job_idx, i as u32));
                     }
                 }
             }
-            true
-        });
-        drop(fd);
-        if let Err(e) = res {
-            run.fail(&s_dir, &e);
         }
-    }
+        jobs.push(DirJob {
+            src_dir: s_dir,
+            dst_dir: d_dir,
+            src_fd,
+            dst_fd,
+            arena,
+            dst_is_fresh,
+        });
 
-    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let limit = run.tracker.limit.load(Ordering::Relaxed);
-    let workers = if limit > 0 || files.len() <= 2 {
-        1
-    } else {
-        crate::fastcopy::threads_for_kind(crate::fastcopy::kind_for(dst), cores).min(files.len())
-    };
-
-    if workers <= 1 {
-        for (s_file, d_file) in &files {
-            if run.cancelled() {
+        if jobs.len() >= MAX_OPEN_JOBS {
+            let ok = flush_copy_batch(&jobs, &work_items, dst, run);
+            work_items.clear();
+            jobs.clear();
+            if !ok {
                 return false;
             }
-            if d_file.is_dir() && std::fs::symlink_metadata(s_file).is_ok_and(|m| !m.file_type().is_symlink()) {
-                if let Err(e) = std::fs::remove_dir_all(d_file) {
-                    run.fail(d_file, &e);
-                    continue;
-                }
-            }
-            match copy_file(s_file, d_file, run) {
-                Ok(true) => run.step(s_file),
-                Ok(false) => return false,
-                Err(e) => run.fail(s_file, &e),
-            }
-        }
-    } else {
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let aborted = std::sync::atomic::AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| {
-                    while !aborted.load(Ordering::Relaxed) {
-                        if run.cancelled() {
-                            aborted.store(true, Ordering::Relaxed);
-                            break;
-                        }
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        let Some((s_file, d_file)) = files.get(idx) else { break };
-                        if d_file.is_dir()
-                            && std::fs::symlink_metadata(s_file).is_ok_and(|m| !m.file_type().is_symlink())
-                        {
-                            if let Err(e) = std::fs::remove_dir_all(d_file) {
-                                run.fail(d_file, &e);
-                                continue;
-                            }
-                        }
-                        match copy_file(s_file, d_file, run) {
-                            Ok(true) => run.step(s_file),
-                            Ok(false) => {
-                                aborted.store(true, Ordering::Relaxed);
-                                break;
-                            }
-                            Err(e) => run.fail(s_file, &e),
-                        }
-                    }
-                });
-            }
-        });
-        if aborted.load(Ordering::Relaxed) {
-            return false;
         }
     }
+
+    if !work_items.is_empty() && !flush_copy_batch(&jobs, &work_items, dst, run) {
+        return false;
+    }
+    drop(jobs);
 
     for (d_dir, mode) in dir_modes.into_iter().rev() {
         let _ = std::fs::set_permissions(d_dir, std::fs::Permissions::from_mode(mode));
@@ -730,37 +851,39 @@ fn delete_dir_contents(dir_fd: RawFd, path: &Path, run: &SharedRun, threads: usi
     if run.cancelled() {
         return false;
     }
-    let Ok(entries_opt) = fastio::read_dir_entries(dir_fd, &|| run.cancelled()) else {
+    let Ok(arena_opt) = fastio::read_dir_arena(dir_fd, &|| run.cancelled()) else {
         return true;
     };
-    let Some(entries) = entries_opt else {
+    let Some(arena) = arena_opt else {
         return false;
     };
 
-    let mut subdirs: Vec<CString> = Vec::new();
-    let mut files: Vec<CString> = Vec::new();
-    for (c_name, d_type) in entries {
+    let mut subdirs: Vec<usize> = Vec::new();
+    let mut files: Vec<usize> = Vec::new();
+    for i in 0..arena.len() {
+        let (c_name, d_type) = arena.get(i);
         let is_dir = match d_type {
             libc::DT_DIR => true,
-            libc::DT_UNKNOWN => fastio::statx_at(dir_fd, &c_name, false, libc::STATX_TYPE)
+            libc::DT_UNKNOWN => fastio::statx_at(dir_fd, c_name, false, libc::STATX_TYPE)
                 .is_ok_and(|s| (s.stx_mode as libc::mode_t & libc::S_IFMT) == libc::S_IFDIR),
             _ => false,
         };
         if is_dir {
-            subdirs.push(c_name);
+            subdirs.push(i);
         } else {
-            files.push(c_name);
+            files.push(i);
         }
     }
 
     if threads > 1 && files.len() > 128 {
         let cancelled = std::sync::atomic::AtomicBool::new(false);
-        files.par_chunks(64).for_each(|chunk| {
+        files.par_chunks(128).for_each(|chunk| {
             if cancelled.load(Ordering::Relaxed) || run.cancelled() {
                 cancelled.store(true, Ordering::Relaxed);
                 return;
             }
-            for c_name in chunk {
+            for &idx in chunk {
+                let (c_name, _) = arena.get(idx);
                 unlink_at_rel(dir_fd, c_name, path, 0, run);
             }
             run.add_items(chunk.len() as u32, Some(path));
@@ -769,11 +892,12 @@ fn delete_dir_contents(dir_fd: RawFd, path: &Path, run: &SharedRun, threads: usi
             return false;
         }
     } else if !files.is_empty() {
-        for chunk in files.chunks(64) {
+        for chunk in files.chunks(128) {
             if run.cancelled() {
                 return false;
             }
-            for c_name in chunk {
+            for &idx in chunk {
+                let (c_name, _) = arena.get(idx);
                 unlink_at_rel(dir_fd, c_name, path, 0, run);
             }
             run.add_items(chunk.len() as u32, Some(path));
@@ -782,11 +906,12 @@ fn delete_dir_contents(dir_fd: RawFd, path: &Path, run: &SharedRun, threads: usi
 
     if threads > 1 && subdirs.len() > 1 {
         let cancelled = std::sync::atomic::AtomicBool::new(false);
-        subdirs.par_iter().for_each(|sub_name| {
+        subdirs.par_iter().for_each(|&idx| {
             if cancelled.load(Ordering::Relaxed) || run.cancelled() {
                 cancelled.store(true, Ordering::Relaxed);
                 return;
             }
+            let (sub_name, _) = arena.get(idx);
             let sub_path = path.join(OsStr::from_bytes(sub_name.to_bytes()));
             match fastio::open_dir_nofollow_at(dir_fd, sub_name) {
                 Ok(sub_fd) => {
@@ -807,10 +932,11 @@ fn delete_dir_contents(dir_fd: RawFd, path: &Path, run: &SharedRun, threads: usi
             return false;
         }
     } else {
-        for sub_name in &subdirs {
+        for &idx in &subdirs {
             if run.cancelled() {
                 return false;
             }
+            let (sub_name, _) = arena.get(idx);
             let sub_path = path.join(OsStr::from_bytes(sub_name.to_bytes()));
             match fastio::open_dir_nofollow_at(dir_fd, sub_name) {
                 Ok(sub_fd) => {

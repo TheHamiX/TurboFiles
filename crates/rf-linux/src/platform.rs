@@ -3023,20 +3023,24 @@ pub mod listing {
         }
         let dir_fd = crate::fastio::open_dir_fd(dir).map_err(map_err)?;
         let fd = dir_fd.as_raw_fd();
-        let raw = crate::fastio::read_dir_entries(fd, cancel)
+        let arena = crate::fastio::read_dir_arena(fd, cancel)
             .map_err(map_err)?
             .ok_or(ListError::Cancelled)?;
 
         let cap = batch_size.clamp(1, 4096);
         let mut total = 0usize;
-        if raw.len() <= 256 {
-            for chunk in raw.chunks(cap) {
+        let len = arena.len();
+        if len <= 256 {
+            let mut start = 0usize;
+            while start < len {
                 if cancel() {
                     return Err(ListError::Cancelled);
                 }
-                let mut batch = Vec::with_capacity(chunk.len());
-                for (c_name, d_type) in chunk {
-                    if let Ok(entry) = crate::fastio::statx_entry_at(fd, c_name, *d_type) {
+                let end = (start + cap).min(len);
+                let mut batch = Vec::with_capacity(end - start);
+                for i in start..end {
+                    let (c_name, d_type) = arena.get(i);
+                    if let Ok(entry) = crate::fastio::statx_entry_at(fd, c_name, d_type) {
                         batch.push(entry);
                     }
                 }
@@ -3044,20 +3048,27 @@ pub mod listing {
                 if !batch.is_empty() {
                     on_batch(batch);
                 }
+                start = end;
             }
         } else {
-            for chunk in raw.chunks(cap) {
+            let mut start = 0usize;
+            while start < len {
                 if cancel() {
                     return Err(ListError::Cancelled);
                 }
-                let batch: Vec<Entry> = chunk
-                    .par_iter()
-                    .filter_map(|(c_name, d_type)| crate::fastio::statx_entry_at(fd, c_name, *d_type).ok())
+                let end = (start + cap).min(len);
+                let batch: Vec<Entry> = (start..end)
+                    .into_par_iter()
+                    .filter_map(|i| {
+                        let (c_name, d_type) = arena.get(i);
+                        crate::fastio::statx_entry_at(fd, c_name, d_type).ok()
+                    })
                     .collect();
                 total += batch.len();
                 if !batch.is_empty() {
                     on_batch(batch);
                 }
+                start = end;
             }
         }
         Ok(total)
