@@ -3227,12 +3227,53 @@ pub mod look {
 
         pub fn is_raw(_ext: &str) -> bool { false }
         pub fn decode_raw_preview(_path: &Path, _max_side: u32) -> Option<Decoded> { None }
-        pub fn dimensions(_path: &Path) -> Option<(u32, u32)> { None }
-        pub fn decode_full(_path: &Path, _max_side: u32) -> anyhow::Result<Decoded> {
-            anyhow::bail!("image decode not implemented on Linux yet")
+        pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
+            image::image_dimensions(path).ok()
         }
-        pub fn decode_picture(_path: &Path, _max_side: u32) -> anyhow::Result<Decoded> {
-            anyhow::bail!("image decode not implemented on Linux yet")
+        pub fn decode_full(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
+            let is_gif = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+            if is_gif {
+                use image::AnimationDecoder;
+                let file = std::fs::File::open(path)?;
+                let decoder = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(file))?;
+                let mut frames = Vec::new();
+                for frame_res in decoder.into_frames().take(240) {
+                    let frame = frame_res?;
+                    let (num, den) = frame.delay().numer_denom_ms();
+                    let delay_ms = if den == 0 { 100 } else { (num / den).max(16) };
+                    let fitted = crate::thumbnails::fit(frame.into_buffer(), max_side);
+                    frames.push((crate::thumbnails::to_bgra(&fitted), delay_ms));
+                }
+                if !frames.is_empty() {
+                    let (width, height) = (frames[0].0.width, frames[0].0.height);
+                    return Ok(Decoded {
+                        source: DecodedSource::Image,
+                        frames,
+                        orientation: 1,
+                        exif: Vec::new(),
+                        width,
+                        height,
+                    });
+                }
+            }
+            decode_picture(path, max_side)
+        }
+        pub fn decode_picture(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
+            let img = crate::thumbnails::open_oriented(path)?;
+            let fitted = crate::thumbnails::fit(img, max_side);
+            let (width, height) = fitted.dimensions();
+            let bgra = crate::thumbnails::to_bgra(&fitted);
+            Ok(Decoded {
+                source: DecodedSource::Image,
+                frames: vec![(bgra, 0)],
+                orientation: 1,
+                exif: Vec::new(),
+                width,
+                height,
+            })
         }
         pub fn decode_raw_detail(
             _path: &Path,
@@ -3246,7 +3287,7 @@ pub mod look {
     }
 
     pub mod pdf {
-        use std::path::Path;
+        use std::path::{Path, PathBuf};
         use crate::thumbs::Bgra;
 
         pub const MAX_WIDTH: u32 = 4096;
@@ -3255,21 +3296,96 @@ pub mod look {
         pub enum PdfError { Password, Unreadable }
         impl std::fmt::Display for PdfError {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("PDF password error")
+                match self {
+                    Self::Password => f.write_str("PDF password required or incorrect"),
+                    Self::Unreadable => f.write_str("PDF could not be read"),
+                }
             }
         }
         impl std::error::Error for PdfError {}
 
-        pub struct Pdf;
+        pub struct Pdf {
+            path: PathBuf,
+            password: Option<String>,
+            pages: u32,
+            sizes: Vec<(f32, f32)>,
+        }
         impl Pdf {
-            pub fn open(_path: &Path, _password: Option<&str>) -> anyhow::Result<Pdf> {
-                anyhow::bail!("PDF preview not implemented on Linux yet")
+            pub fn open(path: &Path, password: Option<&str>) -> anyhow::Result<Pdf> {
+                anyhow::ensure!(crate::on_path("pdfinfo") && crate::on_path("pdftoppm"), PdfError::Unreadable);
+                let mut cmd = std::process::Command::new("pdfinfo");
+                cmd.args(["-f", "1", "-l", "200"]);
+                if let Some(pw) = password {
+                    cmd.args(["-upw", pw]);
+                }
+                cmd.arg(path);
+                let out = cmd.stdin(std::process::Stdio::null()).output().map_err(|_| PdfError::Unreadable)?;
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if !out.status.success() {
+                    if stderr.to_ascii_lowercase().contains("incorrect password") {
+                        return Err(PdfError::Password.into());
+                    }
+                    return Err(PdfError::Unreadable.into());
+                }
+                let text = String::from_utf8_lossy(&out.stdout);
+                let mut pages = 0u32;
+                let mut default_size = (595.0f32, 842.0f32);
+                let mut per_page: Vec<(f32, f32)> = Vec::new();
+                for line in text.lines() {
+                    if let Some(rest) = line.strip_prefix("Pages:") {
+                        pages = rest.trim().parse().unwrap_or(0);
+                    } else if let Some(rest) = line.strip_prefix("Page size:")
+                        && let Some(sz) = parse_pdf_size(rest)
+                    {
+                        default_size = sz;
+                    } else if line.starts_with("Page ")
+                        && let Some((_, after)) = line.split_once("size:")
+                        && let Some(sz) = parse_pdf_size(after)
+                    {
+                        per_page.push(sz);
+                    }
+                }
+                if pages == 0 {
+                    return Err(PdfError::Unreadable.into());
+                }
+                let mut sizes = Vec::with_capacity(pages as usize);
+                for i in 0..(pages as usize) {
+                    sizes.push(per_page.get(i).copied().unwrap_or(default_size));
+                }
+                Ok(Pdf {
+                    path: path.to_path_buf(),
+                    password: password.map(str::to_string),
+                    pages,
+                    sizes,
+                })
             }
-            pub fn page_count(&self) -> u32 { 0 }
-            pub fn page_size(&self, _index: u32) -> anyhow::Result<(f32, f32)> { Ok((0.0, 0.0)) }
-            pub fn render(&self, _index: u32, _width: u32) -> anyhow::Result<Bgra> {
-                anyhow::bail!("PDF preview not implemented on Linux yet")
+            pub fn page_count(&self) -> u32 { self.pages }
+            pub fn page_size(&self, index: u32) -> anyhow::Result<(f32, f32)> {
+                Ok(self.sizes.get(index as usize).copied().unwrap_or((595.0, 842.0)))
             }
+            pub fn render(&self, index: u32, width: u32) -> anyhow::Result<Bgra> {
+                let page_no = (index + 1).max(1).to_string();
+                let w = width.clamp(16, MAX_WIDTH).to_string();
+                let mut cmd = std::process::Command::new("pdftoppm");
+                cmd.args(["-png", "-f", &page_no, "-l", &page_no, "-scale-to-x", &w, "-scale-to-y", "-1", "-singlefile"]);
+                if let Some(pw) = &self.password {
+                    cmd.args(["-upw", pw]);
+                }
+                cmd.arg(&self.path);
+                let out = cmd.stdin(std::process::Stdio::null()).output()?;
+                if !out.status.success() || out.stdout.is_empty() {
+                    anyhow::bail!(PdfError::Unreadable);
+                }
+                let img = image::load_from_memory_with_format(&out.stdout, image::ImageFormat::Png)?;
+                Ok(crate::thumbnails::to_bgra(&img.into_rgba8()))
+            }
+        }
+
+        fn parse_pdf_size(raw: &str) -> Option<(f32, f32)> {
+            let (left, right) = raw.split_once('x')?;
+            let w: f32 = left.trim().split_whitespace().next()?.parse().ok()?;
+            let h: f32 = right.trim().split_whitespace().next()?.parse().ok()?;
+            (w > 0.0 && h > 0.0).then_some((w, h))
         }
     }
 }
@@ -3438,9 +3554,12 @@ pub mod pane_picture {
     use std::path::Path;
     use crate::thumbs::Bgra;
 
-    pub fn handles(_path: &Path) -> bool { false }
-    pub fn decode(_path: &Path, _max_side: u32) -> anyhow::Result<Bgra> {
-        anyhow::bail!("not implemented on Linux yet")
+    pub fn handles(path: &Path) -> bool {
+        crate::thumbnails::decodable(path)
+    }
+    pub fn decode(path: &Path, max_side: u32) -> anyhow::Result<Bgra> {
+        let img = crate::thumbnails::open_oriented(path)?;
+        Ok(crate::thumbnails::to_bgra(&crate::thumbnails::fit(img, max_side)))
     }
 }
 
@@ -3868,10 +3987,77 @@ pub mod recycle {
 pub mod rotate {
     use std::path::Path;
 
-    pub fn can_rotate(_p: &Path) -> bool { false }
-    pub fn next_orientation(cur: u16, _clockwise: bool) -> u16 { cur }
-    pub fn rotate(_path: &Path, _clockwise: bool) -> anyhow::Result<()> {
-        anyhow::bail!("rotate not implemented on Linux yet")
+    pub fn can_rotate(p: &Path) -> bool {
+        p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "jpe" | "jfif" | "webp" | "bmp" | "tif" | "tiff" | "qoi"
+            )
+        })
+    }
+    pub fn next_orientation(cur: u16, clockwise: bool) -> u16 {
+        match (cur, clockwise) {
+            (1, true) => 6,
+            (6, true) => 3,
+            (3, true) => 8,
+            (8, true) => 1,
+            (1, false) => 8,
+            (8, false) => 3,
+            (3, false) => 6,
+            (6, false) => 1,
+            _ => cur,
+        }
+    }
+    pub fn rotate(path: &Path, clockwise: bool) -> anyhow::Result<()> {
+        let format = image::ImageFormat::from_path(path)?;
+        let img = crate::thumbnails::open_oriented(path)?;
+        let rotated = if clockwise {
+            image::DynamicImage::ImageRgba8(image::imageops::rotate90(&img))
+        } else {
+            image::DynamicImage::ImageRgba8(image::imageops::rotate270(&img))
+        };
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png");
+        let tmp = path.with_file_name(format!(
+            ".{}.rf-rot.{}",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            ext
+        ));
+        rotated.save_with_format(&tmp, format)?;
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::path::PathBuf;
+
+        #[test]
+        fn rotate_and_decode_preserve_content_and_swap_dimensions() {
+            let d = std::env::temp_dir().join(format!("rf-linux-rot-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            let p: PathBuf = d.join("rect.png");
+            let img = image::RgbaImage::from_fn(20, 10, |_, _| image::Rgba([10, 20, 30, 255]));
+            img.save(&p).unwrap();
+
+            assert!(can_rotate(&p));
+            assert!(crate::pane_picture::handles(&p));
+            assert_eq!(crate::look::decode::dimensions(&p), Some((20, 10)));
+            let pane = crate::pane_picture::decode(&p, 100).unwrap();
+            assert_eq!((pane.width, pane.height), (20, 10));
+
+            rotate(&p, true).unwrap();
+            let dec = crate::look::decode::decode_full(&p, 100).unwrap();
+            assert_eq!((dec.width, dec.height), (10, 20));
+            assert_eq!(next_orientation(1, true), 6);
+            assert_eq!(next_orientation(1, false), 8);
+
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 }
 
