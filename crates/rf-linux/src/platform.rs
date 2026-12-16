@@ -255,7 +255,7 @@ pub mod apppkg {
 pub mod apps {
     use std::path::{Path, PathBuf};
 
-    #[derive(Debug, Clone)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct App {
         pub name: String,
         pub id: String,
@@ -980,6 +980,17 @@ pub mod drives {
             _ => DiskKind::Unknown,
         }
     }
+    pub fn space_of(root: &Path) -> Option<(u64, u64)> {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(root.as_os_str().as_bytes()).ok()?;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+            return None;
+        }
+        let bsize = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
+        Some((st.f_bavail as u64 * bsize, st.f_blocks as u64 * bsize))
+    }
+    pub fn label_and_fs_of(_root: &Path) -> Option<(String, String)> { None }
 }
 
 pub mod editors {
@@ -1384,6 +1395,15 @@ pub mod fileinfo {
             ..Default::default()
         })
     }
+    pub fn info_for_totals(path: &Path) -> std::io::Result<Info> {
+        let meta = std::fs::metadata(path)?;
+        let is_dir = meta.is_dir();
+        Ok(Info {
+            is_dir,
+            size: if is_dir { 0 } else { meta.len() },
+            ..Default::default()
+        })
+    }
     pub fn size_on_disk(_path: &Path) -> Option<u64> { None }
     pub fn opens_with(_path: &Path) -> Option<String> { None }
     pub fn type_name(_path: &Path) -> Option<String> { None }
@@ -1422,6 +1442,18 @@ pub mod fileops {
         }
     }
     impl std::error::Error for InUse {}
+
+    #[derive(Debug)]
+    pub struct HeldSkipped {
+        pub held: Held,
+        pub left: Vec<PathBuf>,
+    }
+    impl std::fmt::Display for HeldSkipped {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "skipped {} held item(s)", self.left.len())
+        }
+    }
+    impl std::error::Error for HeldSkipped {}
 
     #[derive(Default)]
     pub struct ByteProgress {
@@ -2695,6 +2727,7 @@ pub mod look {
         pub fn selected_path(_kind: TargetKind, _hwnd: isize) -> Option<PathBuf> { None }
         pub fn explorer_place(_hwnd: isize) -> Option<crate::explorer_catch::Caught> { None }
         pub fn explorer_place_now(_hwnd: isize) -> ExplorerPlace { ExplorerPlace::None }
+        pub fn open_explorer_folders() -> Vec<PathBuf> { Vec::new() }
     }
 
     pub mod hook {
@@ -2820,7 +2853,7 @@ pub mod openrules {
     pub fn set_open_alone(_on: bool) {}
     pub fn rules() -> Arc<Vec<OpenRule>> { store().read().clone() }
     pub fn programs_for(_path: &Path) -> Vec<String> { Vec::new() }
-    pub fn open_many(files: Vec<std::path::PathBuf>) {
+    pub fn open_many(files: Vec<std::path::PathBuf>, _sort: rf_core::SortSpec) {
         for f in files {
             let _ = open(&f);
         }
@@ -3015,6 +3048,9 @@ pub mod recycle {
     }
 
     pub struct ShellBin;
+    impl ShellBin {
+        pub fn new(_paths: &[String]) -> Self { Self }
+    }
     impl crate::organize::Recycler for ShellBin {
         fn can_recycle(&self, _path: &Path) -> bool { false }
         fn recycle(&self, _paths: &[PathBuf]) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
@@ -3029,6 +3065,17 @@ pub mod recycle {
     pub fn attribute_survey() -> anyhow::Result<(usize, usize, usize, usize, usize)> { Ok((0, 0, 0, 0, 0)) }
     pub fn list_keys_only() -> anyhow::Result<Vec<String>> { Ok(Vec::new()) }
     pub fn list() -> anyhow::Result<Vec<RecycleItem>> { Ok(Vec::new()) }
+    pub fn items_by_keys(_keys: &[String]) -> anyhow::Result<Vec<RecycleItem>> { Ok(Vec::new()) }
+    #[derive(Debug, Clone, Default)]
+    pub struct Listing {
+        pub skipped: usize,
+        pub errors: usize,
+    }
+    pub fn load_records(_batch: usize, _cancel: &dyn Fn() -> bool, _on_batch: &mut dyn FnMut(Vec<RecycleItem>)) -> anyhow::Result<Listing> {
+        Ok(Listing::default())
+    }
+    pub fn is_full() -> Option<bool> { Some(false) }
+    pub fn latest_item() -> anyhow::Result<Option<RecycleItem>> { Ok(None) }
     pub fn restore(_items: &[RecycleItem]) -> anyhow::Result<()> { Ok(()) }
 
     /// Puts back what a delete moved to the trash (the undo of a delete): each pair is (where it
@@ -3300,6 +3347,8 @@ pub mod shell {
         anyhow::bail!("open_terminal_admin not implemented on Linux yet")
     }
     pub fn resolve_shell_path(_s: &str) -> Option<PathBuf> { None }
+    pub fn is_inalterm(_program: &str) -> bool { false }
+    pub fn is_inalterm_selected() -> bool { false }
 
     #[cfg(test)]
     mod tests {
@@ -3416,6 +3465,7 @@ pub mod single_instance {
     pub fn runs_elevated_elsewhere(_app: &str) -> bool { false }
     pub fn elevated_copy_runs() -> bool { false }
     pub fn notice(_title: &str, _text: &str) {}
+    pub fn wait_for_process(_pid: u32) -> bool { false }
 
     #[cfg(test)]
     mod tests {
@@ -3443,6 +3493,8 @@ pub mod sta {
     pub fn run(f: impl FnOnce(isize) + Send + 'static) { std::thread::spawn(move || f(0)); }
     pub fn run_drag(f: impl FnOnce(isize) + Send + 'static) { std::thread::spawn(move || f(0)); }
     pub fn run_preview(f: impl FnOnce(isize) + Send + 'static) { std::thread::spawn(move || f(0)); }
+    pub fn run_clipboard(f: impl FnOnce(isize) + Send + 'static) { std::thread::spawn(move || f(0)); }
+    pub fn run_menu(f: impl FnOnce(isize) + Send + 'static) { std::thread::spawn(move || f(0)); }
     pub fn call<R: Send + 'static>(limit: std::time::Duration, f: impl FnOnce() -> R + Send + 'static) -> Option<R> {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || { let _ = tx.send(f()); });
@@ -3461,6 +3513,8 @@ pub mod thumbs {
         pub height: u32,
         pub data: Vec<u8>,
     }
+
+    pub fn set_video_thumbnail(_f: fn(&Path, u32) -> Option<Bgra>) {}
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Kind { Icon, Thumbnail, ThumbnailOnly }
@@ -3790,7 +3844,7 @@ pub mod window {
     pub fn raise_above_owner(_hwnd: isize) {}
     pub fn owner_chain_topmost(_hwnd: isize) -> bool { false }
     pub fn enable(_hwnd: isize) {}
-    pub fn hand_foreground(_owner: isize) {}
+    pub fn hand_foreground(_owner: isize) -> (isize, bool) { (0, false) }
     pub fn bring_to_front(_hwnd: isize) {}
     pub fn bring_to_front_quietly(_hwnd: isize) {}
     pub fn is_foreground(_hwnd: isize) -> bool { true }
@@ -3803,4 +3857,9 @@ pub mod window {
     pub fn set_cloaked(_hwnd: isize, _cloaked: bool) {}
     pub fn set_click_through(_hwnd: isize) {}
     pub fn rect_of(_hwnd: isize) -> Option<[i32; 4]> { None }
+    pub fn look_active(_hwnd: isize) {}
+    pub fn reveal_workspace(_hwnd: isize) {}
+    pub fn scale_at_screen(_x: i32, _y: i32) -> f32 { 1.0 }
+    pub fn raise_no_activate(_hwnd: isize) {}
+    pub fn root_window_at_screen_excluding(_x: i32, _y: i32, _skip: isize) -> isize { 0 }
 }

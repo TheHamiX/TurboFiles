@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 pub static KEEP_ACTIVE_LOOK: AtomicBool = AtomicBool::new(false);
 pub static SMOOTH_SCROLL: AtomicBool = AtomicBool::new(true);
 
-pub fn set_frame_dark(_dark: bool) {}
+pub fn set_frame_dark(_dark: Option<bool>) {}
 
 pub mod dnd_hint {
     use std::path::PathBuf;
@@ -21,8 +21,8 @@ pub mod dnd_hint {
     pub fn right_button() -> bool {
         false
     }
-    pub fn set_virtual_reader(_f: fn() -> Vec<PathBuf>) {}
-    pub fn set_drop_keeper(_f: fn(&[PathBuf])) {}
+    pub fn set_virtual_reader(_f: fn(*mut std::ffi::c_void, bool) -> Option<Vec<PathBuf>>) {}
+    pub fn set_drop_keeper(_f: fn(Vec<PathBuf>) -> Vec<PathBuf>) {}
 }
 
 pub mod hybrid {
@@ -41,7 +41,7 @@ pub mod hybrid {
     }
 
     pub fn set_fast_start(_on: bool) {}
-    pub fn gpu_device_ms() -> Option<u64> {
+    pub fn gpu_device_ms() -> Option<u32> {
         None
     }
     pub fn switch_count() -> u64 {

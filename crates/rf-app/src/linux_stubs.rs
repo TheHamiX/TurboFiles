@@ -168,9 +168,9 @@ pub mod shell_api {
     pub fn note_host_start(_args: &[String]) {}
 
     pub mod cover {
-        use gpui_kit::App;
+        use gpui_kit::{App, WindowId};
 
-        pub fn window_ids(_cx: &App) -> Vec<isize> {
+        pub fn window_ids(_cx: &App) -> Vec<WindowId> {
             Vec::new()
         }
         pub fn recover_explorer_icons() {}
@@ -212,6 +212,13 @@ pub mod shell_api {
 
     pub mod timing {
         pub fn mark(_label: &str) {}
+    }
+
+    pub mod taskbar_hide {
+        use gpui_kit::App;
+        pub fn fault(_cx: &App) -> Option<rf_win::taskbar_hide::Fault> {
+            None
+        }
     }
 }
 

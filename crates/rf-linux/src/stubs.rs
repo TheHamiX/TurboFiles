@@ -339,6 +339,8 @@ pub mod default_fm {
         }
         Ok(())
     }
+    pub fn is_shell_place(_arg: &str) -> bool { false }
+    pub fn open_place_in_explorer(_arg: &str) -> bool { false }
     pub fn heal(_exe: &str, _classes: &str) -> bool { false }
     pub fn add_archives(_exe: &str, _classes: &str) -> bool { false }
     pub fn forwarded_recently(_arg: &str) -> bool { false }
@@ -350,6 +352,10 @@ pub mod default_fm {
 pub mod desktop {
     pub mod cover {
         pub fn is_cover(_hwnd: isize) -> bool { false }
+        pub fn activate(_hwnd: isize) {}
+    }
+    pub mod explorer_icons {
+        pub fn show_back_now() -> bool { false }
     }
     pub mod regnotify {
         use std::sync::Arc;
@@ -402,6 +408,13 @@ pub mod dnd {
     pub fn our_drag_running() -> bool { false }
     pub fn drag_out(_owner: isize, _ui_thread: u32, _paths: &[PathBuf]) -> anyhow::Result<DropEffect> { Ok(DropEffect(0)) }
     pub fn drag_out_copy_only(_owner: isize, _ui_thread: u32, _paths: &[PathBuf]) -> anyhow::Result<DropEffect> { Ok(DropEffect(0)) }
+    pub fn drag_out_deferred(
+        _owner: isize,
+        _ui_thread: u32,
+        _ready: std::thread::JoinHandle<anyhow::Result<Vec<PathBuf>>>,
+    ) -> anyhow::Result<DropEffect> {
+        Ok(DropEffect(0))
+    }
     pub fn is_invalid_drop(sources: &[PathBuf], dest: &Path) -> bool {
         if sources.is_empty() {
             return true;
@@ -449,11 +462,80 @@ pub mod dock {
         #[derive(Debug, Clone, Copy, Default)]
         pub struct Rect { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
         impl Rect {
+            pub const fn from_xywh(x: i32, y: i32, w: i32, h: i32) -> Self {
+                Self { left: x, top: y, right: x + w, bottom: y + h }
+            }
             pub fn contains(&self, x: i32, y: i32) -> bool {
                 x >= self.left && x < self.right && y >= self.top && y < self.bottom
             }
         }
+        pub const MARGIN_BOTTOM: f32 = 4.0;
+        pub const MIDDLE_HEIGHT: f32 = 72.0;
+        pub const SIDE_HEIGHT: f32 = 48.0;
+        pub const MIN_GAP: f32 = 8.0;
+        pub const LEFT_CENTRE_SPACE: f32 = 248.0;
+        pub fn px(logical: f32, scale: f32) -> i32 {
+            (logical * scale).round() as i32
+        }
         pub fn set_radius(_r: f32) {}
+    }
+    pub mod dragkeys {
+        pub fn escape_down() -> bool { false }
+    }
+    pub mod fullscreen {
+        pub fn is_capture_overlay(_hwnd: isize) -> bool { false }
+        pub fn set_ignored_apps(_list: &str) {}
+    }
+    pub mod size_live {
+        pub const MIN: u16 = 500;
+        pub const MAX: u16 = 1500;
+        pub const STEP: u16 = 50;
+        pub const DEFAULT: u16 = 1000;
+        pub const POSITIONS: u8 = ((MAX - MIN) / STEP) as u8;
+        pub fn factor(permille: u16) -> f32 { f32::from(permille) / 1000.0 }
+        pub fn from_number(v: f64) -> u16 {
+            if v.is_nan() { return DEFAULT; }
+            (v * 1000.0).round().clamp(f64::from(MIN), f64::from(MAX)) as u16
+        }
+        pub fn clamp(permille: u16) -> u16 { permille.clamp(MIN, MAX) }
+        pub fn from_legacy_name(name: &str) -> Option<u16> {
+            match name.trim().to_ascii_lowercase().as_str() {
+                "small" => Some(850),
+                "medium" => Some(DEFAULT),
+                "large" => Some(1200),
+                "xlarge" => Some(1400),
+                _ => None,
+            }
+        }
+        pub fn legacy_name(permille: u16) -> Option<&'static str> {
+            match permille {
+                850 => Some("small"),
+                DEFAULT => Some("medium"),
+                1200 => Some("large"),
+                1400 => Some("xlarge"),
+                _ => None,
+            }
+        }
+        pub fn position_of(permille: u16) -> u8 { ((clamp(permille) - MIN + STEP / 2) / STEP) as u8 }
+        pub fn at_position(position: u8) -> u16 { MIN + STEP * u16::from(position.min(POSITIONS)) }
+        pub fn percent_text(permille: u16, turkish: bool) -> String {
+            let percent = (u32::from(permille) + 5) / 10;
+            if turkish { format!("%{percent}") } else { format!("{percent}%") }
+        }
+    }
+    pub mod thin {
+        pub const INTENT_SLACK: f32 = 5.0;
+        pub const INTENT_MS: u64 = 50;
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct Intent;
+        impl Intent {
+            pub fn inside(&mut self, _now_ms: u64, _x: i32, _y: i32, _slack: i32) -> bool { false }
+            pub fn outside(&mut self) {}
+            pub fn reset(&mut self) {}
+        }
+        pub fn reserved_thickness(unit: f32, _thin: bool) -> i32 {
+            super::layout::px(76.0, unit)
+        }
     }
     pub mod magnify {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -497,6 +579,67 @@ pub mod dock {
 }
 
 pub mod engine_guard {
+    use std::time::Duration;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Op {
+        Rename,
+        PermanentDelete,
+        RecycleDelete,
+        Copy,
+        Move,
+        RestoreFromBin,
+        DeleteFromBin,
+    }
+    impl Op {
+        pub fn what(self) -> &'static str {
+            match self {
+                Self::Rename => "Rename",
+                Self::PermanentDelete => "Delete",
+                Self::RecycleDelete => "Recycle",
+                Self::Copy => "Copy",
+                Self::Move => "Move",
+                Self::RestoreFromBin => "Restore",
+                Self::DeleteFromBin => "Delete",
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    pub struct NoShellEngine {
+        pub op: Op,
+    }
+    impl std::fmt::Display for NoShellEngine {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{} requires a shell engine", self.op.what())
+        }
+    }
+    impl std::error::Error for NoShellEngine {}
+
+    #[derive(Debug)]
+    pub struct PartlyDone {
+        pub op: Op,
+        pub left: Option<usize>,
+    }
+    impl std::fmt::Display for PartlyDone {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{} stopped early", self.op.what())
+        }
+    }
+    impl std::error::Error for PartlyDone {}
+
+    #[derive(Debug)]
+    pub struct EngineStalled {
+        pub op: Op,
+        pub waited: Duration,
+    }
+    impl std::fmt::Display for EngineStalled {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{} stalled", self.op.what())
+        }
+    }
+    impl std::error::Error for EngineStalled {}
+
     pub fn shell_present() -> bool { true }
     pub fn not_run_without_shell(_name: &str) -> bool { false }
 }
@@ -509,6 +652,7 @@ pub mod everything {
     pub fn available() -> bool { false }
     pub fn folder_sizes(_dirs: &[PathBuf]) -> HashMap<PathBuf, u64> { HashMap::new() }
     pub fn forget(_parent: &Path) {}
+    pub fn search(_pattern: &str, _dirs_only: bool, _max: usize) -> Vec<(PathBuf, bool)> { Vec::new() }
 }
 
 pub mod explorer_catch {
@@ -579,9 +723,31 @@ pub mod glass {
     impl LookParams {
         pub const DEFAULT: Self = Self { frost: 0.0, tint: 0.0, refraction: 0.0, saturation: 1.0 };
     }
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct Shadow {
+        pub blur: f32,
+        pub dy: f32,
+        pub opacity: f32,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct GlassOptions {
+        pub dark: bool,
+        pub radius_px: Option<f32>,
+        pub cut_corners: bool,
+        pub shape: Option<[f32; 4]>,
+        pub shadow: Option<Shadow>,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct LensSpec {
+        pub key: u64,
+        pub rect: [f32; 4],
+        pub clip: [f32; 4],
+        pub radius: f32,
+    }
     pub fn capture_mode() -> CaptureMode { CaptureMode::Off }
     pub fn state(_hwnd: isize) -> GlassState { GlassState::Off }
     pub fn attach(_hwnd: isize, _dark: bool) -> bool { false }
+    pub fn attach_with(_hwnd: isize, _opts: GlassOptions) -> bool { false }
     pub fn detach(_hwnd: isize) {}
     pub fn set_dark(_hwnd: isize, _dark: bool) {}
     pub fn set_look(_look: LookParams) {}
@@ -589,6 +755,11 @@ pub mod glass {
     pub fn set_freeze_when_behind(_on: bool) {}
     pub fn set_flat_maximized(_on: bool) {}
     pub fn pointer_over(_hwnd: isize) {}
+    pub fn exclude_from_capture(_hwnd: isize, _on: bool) {}
+    pub fn set_lens(_hwnd: isize, _slot: u8, _lens: Option<LensSpec>, _animate: bool) {}
+    pub fn set_rim_cap(_hwnd: isize, _cap: Option<f32>) {}
+    pub fn lift_leftover_exclusion(_hwnd: isize) {}
+    pub fn set_tint_opacity_override(_opacity: Option<f32>) {}
 }
 
 pub mod hotkey {
@@ -605,6 +776,8 @@ pub mod hotkey {
     impl std::error::Error for HotkeyError {}
     pub fn set_handler(_f: impl Fn() + Send + 'static) {}
     pub fn set(_keys: Option<&str>) -> Result<(), HotkeyError> { Ok(()) }
+    pub fn set_second_handler(_f: impl Fn() + Send + 'static) {}
+    pub fn set_second(_keys: Option<&str>) -> Result<(), HotkeyError> { Ok(()) }
 }
 
 pub mod indexer {
@@ -614,12 +787,23 @@ pub mod indexer {
     pub fn start(_roots: Vec<PathBuf>, _dir: PathBuf) {}
     pub fn stop() {}
     pub fn status() -> Vec<(PathBuf, State, usize, usize)> { Vec::new() }
+    pub fn entries_so_far() -> Vec<(PathBuf, usize)> { Vec::new() }
     pub fn local_roots(_hard_drives: bool) -> Vec<PathBuf> { Vec::new() }
     pub fn network_roots() -> Vec<PathBuf> { Vec::new() }
     pub fn roots_for_letters(_letters: &[String]) -> Vec<PathBuf> { Vec::new() }
     pub fn running() -> bool { false }
     pub fn search(_query: &str, _under: &Path, _include_hidden: bool, _max: usize) -> Option<Vec<PathBuf>> { None }
     pub fn search_ranked(_query: &str, _under: &Path, _include_hidden: bool, _max: usize, _rank: &(dyn Fn(&str) -> Option<i32> + Sync)) -> Option<Vec<(i32, PathBuf)>> { None }
+    pub fn search_ranked_entries(
+        _pattern: &str,
+        _under: &Path,
+        _include_hidden: bool,
+        _dirs_only: bool,
+        _max: usize,
+        _rank: &(dyn Fn(&str) -> Option<i32> + Sync),
+    ) -> Option<Vec<(i32, PathBuf, bool)>> {
+        None
+    }
     pub fn release_drive(_letter: char) -> usize { 0 }
 }
 
@@ -764,6 +948,14 @@ pub mod network {
     pub fn network_shortcuts() -> Vec<(String, PathBuf)> { Vec::new() }
     pub fn map_drive_dialog(_owner: isize) {}
     pub fn disconnect_drive_dialog(_owner: isize) {}
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum SignInPlace {
+        Drive(char),
+        Share(String),
+    }
+    pub fn sign_in_place(_path: &Path) -> Option<SignInPlace> { None }
+    pub fn sign_in_wanted(_path: &Path, _text: &str) -> bool { false }
+    pub fn sign_in(_place: &SignInPlace) -> bool { false }
 }
 
 pub mod overlays {
@@ -837,6 +1029,8 @@ pub mod preview_host {
     pub fn media_seek(_fraction: f64) {}
     pub fn media_reposition(_rect: [i32; 4]) {}
     pub fn media_state() -> Option<MediaState> { None }
+    pub fn set_holes(_holes: Vec<[i32; 4]>) {}
+    pub fn host_exists() -> bool { false }
 }
 
 pub mod propcols {
@@ -845,6 +1039,8 @@ pub mod propcols {
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
     use rf_core::propcols::{PropCell, PropKind};
+
+    pub const COMMENT: &str = "System.Comment";
 
     #[derive(Debug, Clone)]
     pub struct PropInfo {
@@ -1097,6 +1293,7 @@ pub mod shell_switch {
     pub fn is_on(_guard: &Path) -> bool { false }
     pub fn set(_guard: &Path, _on: bool) -> anyhow::Result<()> { Ok(()) }
     pub fn guard_next_to(_exe: &Path) -> Option<PathBuf> { None }
+    pub fn has_shell_app_runtime() -> bool { false }
 }
 
 pub mod shell_window {
@@ -1250,8 +1447,12 @@ pub mod syncroots {
         pub name: String,
         pub path: PathBuf,
     }
+    impl SyncRoot {
+        pub fn shell_item(&self) -> Option<String> { None }
+    }
     pub fn list() -> Vec<SyncRoot> { Vec::new() }
     pub fn pinned_folders() -> Vec<SyncRoot> { Vec::new() }
+    pub fn without_root_items(pinned: Vec<SyncRoot>, _roots: &[SyncRoot]) -> Vec<SyncRoot> { pinned }
 }
 
 pub mod sysparams {
@@ -1262,7 +1463,15 @@ pub mod sysparams {
 
 pub mod sysstatus {}
 pub mod taskbar_autohide {}
-pub mod taskbar_hide {}
+pub mod taskbar_hide {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Fault {
+        GuardMissing,
+        GuardNotConfirmed,
+        GuardLost,
+        RecordNotSaved,
+    }
+}
 
 pub mod taskbar_progress {
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1270,7 +1479,9 @@ pub mod taskbar_progress {
     pub fn set(_hwnd: isize, _state: State) {}
 }
 
-pub mod tasklist {}
+pub mod tasklist {
+    pub fn processes_with_task_windows(_exe: &std::path::Path) -> Vec<u32> { Vec::new() }
+}
 pub mod toasts {}
 
 pub mod tray {
@@ -1479,6 +1690,25 @@ pub mod convert {
     pub struct Outcome {
         pub source: PathBuf,
         pub result: anyhow::Result<PathBuf>,
+    }
+
+    pub fn pictures_with(
+        sources: &[PathBuf],
+        cancel: &AtomicBool,
+        progress: &(dyn Fn(u32, u32, &str) + Sync),
+        convert: &(dyn Fn(&Path) -> anyhow::Result<PathBuf> + Sync + std::panic::RefUnwindSafe),
+    ) -> Vec<Outcome> {
+        let total = sources.len() as u32;
+        let mut out = Vec::with_capacity(sources.len());
+        for (i, s) in sources.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let name = s.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            progress(i as u32 + 1, total, &name);
+            out.push(Outcome { source: s.clone(), result: convert(s) });
+        }
+        out
     }
 
     /// The source's EXIF note as the result is to carry it, when the options ask for it and the format holds one (JPEG, PNG,
@@ -1758,9 +1988,84 @@ pub mod convert_documents {
 }
 
 pub mod convert_video {
+    pub trait Reporter {
+        fn progress(&mut self, done: f64) -> bool;
+        fn note(&mut self, _what: &str) {}
+    }
     pub fn encoders() -> rf_convert::Encoders { rf_convert::Encoders::default() }
     pub fn encoders_cached() -> rf_convert::Encoders { rf_convert::Encoders::default() }
     pub fn default_options() -> rf_convert::VideoOptions { rf_convert::VideoOptions::default() }
+    pub fn run(_job: &rf_convert::VideoJob, _rep: &mut dyn Reporter) -> anyhow::Result<()> {
+        anyhow::bail!("video conversion is not implemented on Linux yet")
+    }
+}
+
+pub mod picker_uia {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum PickerUiaCmd {
+        SetName(String),
+        Accept,
+        Cancel,
+    }
+    #[derive(Debug, Clone)]
+    pub struct PickerUiaConfig {
+        pub title: String,
+        pub edit_label: String,
+        pub ok_label: String,
+        pub cancel_label: String,
+        pub initial_name: String,
+    }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PickerPart {
+        Name,
+        Accept,
+        Cancel,
+    }
+    pub struct PickerUiaHandle;
+    impl PickerUiaHandle {
+        pub fn set_name(&self, _name: &str) {}
+        pub fn set_bounds(&self, _part: PickerPart, _rect: (i32, i32, i32, i32)) {}
+    }
+    pub fn attach(_hwnd: isize, _cfg: PickerUiaConfig, _on_cmd: impl Fn(PickerUiaCmd) + Send + Sync + 'static) -> Option<PickerUiaHandle> {
+        None
+    }
+}
+
+pub mod cursor_blur {
+    pub const MAX_LENGTH: u8 = 150;
+    pub const MIN_LENGTH: u8 = 10;
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Params {
+        pub opacity: u8,
+        pub length: u8,
+        pub min_speed: u8,
+        pub hide: bool,
+    }
+    impl Default for Params {
+        fn default() -> Self {
+            Self { opacity: 50, length: 30, min_speed: 25, hide: false }
+        }
+    }
+}
+
+pub mod openwith {
+    use std::path::PathBuf;
+    #[derive(Clone)]
+    pub struct App {
+        pub name: String,
+        pub icon_location: String,
+        pub icon_index: i32,
+        pub icon: Option<crate::ctxmenu::ShellIcon>,
+    }
+    pub fn ext_for_items(items: &[PathBuf]) -> Option<String> {
+        let first = items.first()?;
+        let ext = first.extension()?.to_str()?;
+        Some(format!(".{ext}"))
+    }
+    pub fn handlers(_ext: &str) -> Vec<App> { Vec::new() }
+    pub fn invoke(_ext: &str, _name: &str, _items: &[PathBuf]) -> anyhow::Result<()> {
+        anyhow::bail!("open with is not implemented on Linux yet")
+    }
 }
 
 pub mod thumb_disk {
