@@ -990,7 +990,9 @@ pub mod drives {
         let bsize = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
         Some((st.f_bavail as u64 * bsize, st.f_blocks as u64 * bsize))
     }
-    pub fn label_and_fs_of(_root: &Path) -> Option<(String, String)> { None }
+    pub fn label_and_fs_of(root: &Path) -> Option<(String, String)> {
+        volume_of(root).map(|v| (v.label, v.fs))
+    }
 }
 
 pub mod editors {
@@ -1105,8 +1107,14 @@ pub mod fastcopy {
     pub fn discard(_journal: &Path) {}
     pub fn resume(_journal: &Path, _tracker: Arc<Tracker>) -> anyhow::Result<bool> { Ok(false) }
     pub fn set_disk_overrides(_list: Vec<(String, DiskKind)>) {}
-    pub fn kind_for(_p: &Path) -> DiskKind { DiskKind::Unknown }
-    pub fn threads_for_kind(_kind: DiskKind, _cores: usize) -> usize { 1 }
+    pub fn kind_for(p: &Path) -> DiskKind { crate::drives::disk_kind(p) }
+    pub fn threads_for_kind(kind: DiskKind, cores: usize) -> usize {
+        match kind {
+            DiskKind::NvmeSsd => cores.clamp(4, 16),
+            DiskKind::SataSsd | DiskKind::DramlessSsd | DiskKind::Unknown => cores.clamp(2, 8),
+            DiskKind::Hdd | DiskKind::UsbStick | DiskKind::Network => 1,
+        }
+    }
     pub fn copy(sources: &[PathBuf], dest_dir: &Path, tracker: &Tracker, _threads: usize) -> Outcome {
         let before = tracker.results.lock().unwrap().len();
         let ok = crate::ops::transfer(Transfer::Copy, sources, dest_dir, tracker).is_ok();
@@ -1124,14 +1132,18 @@ pub mod fastdelete {
     use std::sync::Arc;
     use crate::fileops::Tracker;
 
-    pub fn delete_permanent(paths: &[PathBuf], tracker: Arc<Tracker>, _threads: usize) -> anyhow::Result<bool> {
-        crate::ops::delete_permanent(paths, &tracker)
+    pub fn delete_permanent(paths: &[PathBuf], tracker: Arc<Tracker>, threads: usize) -> anyhow::Result<bool> {
+        crate::ops::delete_permanent_parallel(paths, &tracker, threads)
     }
-    pub fn delete_without_shell(paths: &[PathBuf], tracker: Arc<Tracker>, _threads: usize) -> anyhow::Result<bool> {
-        crate::ops::delete_permanent(paths, &tracker)
+    pub fn delete_without_shell(paths: &[PathBuf], tracker: Arc<Tracker>, threads: usize) -> anyhow::Result<bool> {
+        crate::ops::delete_permanent_parallel(paths, &tracker, threads)
     }
     pub fn remove_verified(_files: &[PathBuf], _dirs: &[PathBuf]) -> bool { false }
-    pub fn threads_for(_paths: &[PathBuf]) -> usize { 1 }
+    pub fn threads_for(paths: &[PathBuf]) -> usize {
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let kind = paths.first().map_or(crate::drives::DiskKind::Unknown, |p| crate::fastcopy::kind_for(p));
+        crate::fastcopy::threads_for_kind(kind, cores)
+    }
 }
 
 pub mod fastrecycle {
@@ -1542,8 +1554,16 @@ pub mod fileops {
     }
     /// (Windows only: there a name such as `nul` is a device's; here it is a file like any other)
     pub fn device_named(_p: &Path) -> bool { false }
-    pub fn rename(_path: &Path, _new_name: &str) -> anyhow::Result<bool> {
-        anyhow::bail!("not implemented on Linux yet")
+    pub fn rename(path: &Path, new_name: &str) -> anyhow::Result<bool> {
+        if new_name.is_empty() || new_name == "." || new_name == ".." || new_name.contains(['/', '\0']) {
+            anyhow::bail!("invalid file name: {new_name:?}");
+        }
+        if path.file_name().and_then(|n| n.to_str()) == Some(new_name) {
+            return Ok(true);
+        }
+        let to = path.with_file_name(new_name);
+        rename_no_replace(path, &to)?;
+        Ok(true)
     }
     pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
         use std::ffi::CString;

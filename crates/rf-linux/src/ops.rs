@@ -1,23 +1,28 @@
-//! Copy, move and permanent delete on Linux, behind `fileops`, `fastcopy` and `fastdelete` (issue 2: they were stubs that
-//! failed with "not implemented"). Plain `std::fs` plus `renameat2`: there is no shell engine to hand the work to, so this is
-//! the whole engine. It keeps the contract the app relies on with the Windows engine: undo pairs in `tracker.results`,
-//! progress through `on_progress` and `bytes`, `Ok(false)` when the user cancelled, pause and the speed limit honoured,
-//! and the conflicts asked in one list through `tracker.ask`.
+//! Copy, move and permanent delete on Linux, behind `fileops`, `fastcopy` and `fastdelete`.
+//! Uses `getdents64`, `statx`, `FICLONE` (instant CoW reflink when supported), `copy_file_range`,
+//! parallel worker pools, and parallel `unlinkat` while keeping the `Tracker` contract intact:
+//! undo pairs in `tracker.results`, progress through `on_progress` and `bytes`, `Ok(false)` when
+//! cancelled, pause and speed limit honoured, and conflicts asked in one list through `tracker.ask`.
 
-use std::io::{Read, Write};
+use std::ffi::{CStr, CString, OsStr};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use rayon::prelude::*;
 
 use crate::fastcopy::{Conflict, Resolve};
+use crate::fastio;
 use crate::fileops::{Tracker, Transfer};
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Copy and move
 // ---------------------------------------------------------------------------------------------------------------------
 
-/// What the walk found: files (and links) to count, bytes to show.
 #[derive(Default)]
 struct Totals {
     items: u32,
@@ -25,56 +30,199 @@ struct Totals {
 }
 
 fn measure(p: &Path, t: &mut Totals) {
-    let Ok(md) = std::fs::symlink_metadata(p) else { return };
-    if md.is_dir() {
-        t.items += 1;
-        if let Ok(rd) = std::fs::read_dir(p) {
-            for e in rd.flatten() {
-                measure(&e.path(), t);
+    let Ok(c_p) = fastio::path_to_cstring(p) else { return };
+    let Ok(stx) = fastio::statx_at(libc::AT_FDCWD, &c_p, false, fastio::STATX_SIZE_MASK) else { return };
+    if (stx.stx_mode as libc::mode_t & libc::S_IFMT) != libc::S_IFDIR {
+        t.items = t.items.saturating_add(1);
+        t.bytes = t.bytes.saturating_add(stx.stx_size);
+        return;
+    }
+    t.items = t.items.saturating_add(1);
+    let Ok(fd) = fastio::open_dir_nofollow_path(p) else { return };
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    let mut sub_items = 0u64;
+    let mut sub_bytes = 0u64;
+    let _ = fastio::for_each_dirent_fd(fd.as_raw_fd(), &mut |c_name, d_type| {
+        match d_type {
+            libc::DT_DIR => {
+                sub_items += 1;
+                subdirs.push(p.join(OsStr::from_bytes(c_name.to_bytes())));
+            }
+            libc::DT_REG => {
+                sub_items += 1;
+                if let Ok(cstx) = fastio::statx_at(fd.as_raw_fd(), c_name, false, fastio::STATX_SIZE_MASK) {
+                    sub_bytes = sub_bytes.saturating_add(cstx.stx_size);
+                }
+            }
+            libc::DT_LNK => {
+                sub_items += 1;
+                if let Ok(cstx) = fastio::statx_at(fd.as_raw_fd(), c_name, false, fastio::STATX_SIZE_MASK) {
+                    sub_bytes = sub_bytes.saturating_add(cstx.stx_size);
+                }
+            }
+            _ => {
+                sub_items += 1;
+                if let Ok(cstx) = fastio::statx_at(fd.as_raw_fd(), c_name, false, fastio::STATX_SIZE_MASK) {
+                    if (cstx.stx_mode as libc::mode_t & libc::S_IFMT) == libc::S_IFDIR {
+                        subdirs.push(p.join(OsStr::from_bytes(c_name.to_bytes())));
+                    } else {
+                        sub_bytes = sub_bytes.saturating_add(cstx.stx_size);
+                    }
+                }
             }
         }
-    } else {
-        t.items += 1;
-        t.bytes += md.len();
+        true
+    });
+    drop(fd);
+    t.items = t.items.saturating_add(sub_items.min(u32::MAX as u64) as u32);
+    t.bytes = t.bytes.saturating_add(sub_bytes);
+    for sub in subdirs {
+        measure_children_parallel(&sub, t);
     }
 }
 
-struct Run<'a> {
-    tracker: &'a Tracker,
-    done_items: u32,
-    total_items: u32,
-    done_bytes: u64,
-    total_bytes: u64,
-    errors: Vec<String>,
+fn measure_children_parallel(dir: &Path, t: &mut Totals) {
+    let items = AtomicU64::new(0);
+    let bytes = AtomicU64::new(0);
+
+    fn walk_dir<'a>(path: PathBuf, items: &'a AtomicU64, bytes: &'a AtomicU64, scope: &rayon::Scope<'a>) {
+        let Ok(fd) = fastio::open_dir_nofollow_path(&path) else { return };
+        let mut local_items = 0u64;
+        let mut local_bytes = 0u64;
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        let _ = fastio::for_each_dirent_fd(fd.as_raw_fd(), &mut |c_name, d_type| {
+            local_items += 1;
+            match d_type {
+                libc::DT_DIR => {
+                    subdirs.push(path.join(OsStr::from_bytes(c_name.to_bytes())));
+                }
+                libc::DT_REG | libc::DT_LNK => {
+                    if let Ok(stx) = fastio::statx_at(fd.as_raw_fd(), c_name, false, fastio::STATX_SIZE_MASK) {
+                        local_bytes = local_bytes.saturating_add(stx.stx_size);
+                    }
+                }
+                _ => {
+                    if let Ok(stx) = fastio::statx_at(fd.as_raw_fd(), c_name, false, fastio::STATX_SIZE_MASK) {
+                        if (stx.stx_mode as libc::mode_t & libc::S_IFMT) == libc::S_IFDIR {
+                            subdirs.push(path.join(OsStr::from_bytes(c_name.to_bytes())));
+                        } else {
+                            local_bytes = local_bytes.saturating_add(stx.stx_size);
+                        }
+                    }
+                }
+            }
+            true
+        });
+        drop(fd);
+        if local_items != 0 {
+            items.fetch_add(local_items, Ordering::Relaxed);
+        }
+        if local_bytes != 0 {
+            bytes.fetch_add(local_bytes, Ordering::Relaxed);
+        }
+        for sub in subdirs {
+            scope.spawn(move |s| walk_dir(sub, items, bytes, s));
+        }
+    }
+
+    let dir_buf = dir.to_path_buf();
+    rayon::scope(|s| walk_dir(dir_buf, &items, &bytes, s));
+    t.items = t.items.saturating_add(items.load(Ordering::Relaxed).min(u32::MAX as u64) as u32);
+    t.bytes = t.bytes.saturating_add(bytes.load(Ordering::Relaxed));
 }
 
-impl Run<'_> {
+struct SharedRun<'a> {
+    tracker: &'a Tracker,
+    done_items: AtomicU32,
+    total_items: AtomicU32,
+    done_bytes: AtomicU64,
+    total_bytes: AtomicU64,
+    errors: Mutex<Vec<String>>,
+    progress_gate: Mutex<Instant>,
+}
+
+impl<'a> SharedRun<'a> {
+    fn new(tracker: &'a Tracker, total_items: u32, total_bytes: u64) -> Self {
+        let now = Instant::now();
+        Self {
+            tracker,
+            done_items: AtomicU32::new(0),
+            total_items: AtomicU32::new(total_items),
+            done_bytes: AtomicU64::new(0),
+            total_bytes: AtomicU64::new(total_bytes),
+            errors: Mutex::new(Vec::new()),
+            progress_gate: Mutex::new(now.checked_sub(Duration::from_secs(1)).unwrap_or(now)),
+        }
+    }
+
     fn cancelled(&self) -> bool {
-        // a paused operation waits here (the Status Center's pause button)
         while self.tracker.paused.load(Ordering::Relaxed) && !self.tracker.cancel.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(100));
         }
         self.tracker.cancel.load(Ordering::Relaxed)
     }
-    fn step(&mut self, name: &Path) {
-        self.done_items = (self.done_items + 1).min(self.total_items.max(1));
-        let label = name.file_name().map(|n| n.to_string_lossy().into_owned());
-        (self.tracker.on_progress)(self.done_items, self.total_items.max(1), label);
+
+    fn add_items(&self, count: u32, name: Option<&Path>) {
+        let total = self.total_items.load(Ordering::Relaxed).max(1);
+        let prev = self.done_items.fetch_add(count, Ordering::Relaxed);
+        let done = prev.saturating_add(count).min(total);
+        if total <= 32 || done == total {
+            let label = name.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+            (self.tracker.on_progress)(done, total, label);
+            return;
+        }
+        if let Ok(mut last) = self.progress_gate.try_lock()
+            && last.elapsed() >= Duration::from_millis(16)
+        {
+            *last = Instant::now();
+            let label = name.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+            (self.tracker.on_progress)(done, total, label);
+        }
     }
-    fn add_bytes(&mut self, n: u64) {
-        self.done_bytes += n;
-        self.tracker.bytes.set(self.done_bytes, self.total_bytes);
+
+    fn step(&self, name: &Path) {
+        self.add_items(1, Some(name));
     }
+
+    fn add_bytes(&self, n: u64) {
+        if n == 0 {
+            return;
+        }
+        let done = self.done_bytes.fetch_add(n, Ordering::Relaxed).saturating_add(n);
+        let total = self.total_bytes.load(Ordering::Relaxed);
+        self.tracker.bytes.set(done, total);
+    }
+
     /// Bytes that will not go through the engine after all (an item renamed instead of copied):
     /// they leave the total, so the bar stays right without the speed meter seeing them arrive at
     /// once (issue 1292: the "1.29GB/s" of a move inside one file system).
-    fn drop_bytes(&mut self, n: u64) {
-        self.total_bytes = self.total_bytes.saturating_sub(n).max(self.done_bytes);
-        self.tracker.bytes.set(self.done_bytes, self.total_bytes);
+    fn drop_bytes(&self, n: u64) {
+        let done = self.done_bytes.load(Ordering::Relaxed);
+        let mut cur = self.total_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_sub(n).max(done);
+            match self.total_bytes.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => {
+                    self.tracker.bytes.set(done, next);
+                    break;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
     }
-    fn fail(&mut self, p: &Path, e: &std::io::Error) {
+
+    fn fail(&self, p: &Path, e: &std::io::Error) {
         self.tracker.failures.lock().unwrap().push((e.raw_os_error().unwrap_or(-1), Some(p.to_path_buf())));
-        self.errors.push(format!("{}: {e}", p.display()));
+        self.errors.lock().unwrap().push(format!("{}: {e}", p.display()));
+    }
+
+    fn finish_progress(&self) {
+        let total = self.total_items.load(Ordering::Relaxed).max(1);
+        let done = self.done_items.load(Ordering::Relaxed).min(total);
+        (self.tracker.on_progress)(done, total, None);
+        let done_b = self.done_bytes.load(Ordering::Relaxed);
+        let total_b = self.total_bytes.load(Ordering::Relaxed);
+        self.tracker.bytes.set(done_b, total_b);
     }
 }
 
@@ -108,10 +256,11 @@ fn exists(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok()
 }
 
-/// Copies one file's bytes, permissions and times; a link as a link.
-fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<bool> {
-    let md = std::fs::symlink_metadata(src)?;
-    if md.file_type().is_symlink() {
+/// Copies one file's bytes (via `FICLONE` / `copy_file_range` / fallback), permissions and times; a link as a link.
+fn copy_file(src: &Path, dst: &Path, run: &SharedRun) -> std::io::Result<bool> {
+    let c_src = fastio::path_to_cstring(src)?;
+    let stx = fastio::statx_at(libc::AT_FDCWD, &c_src, false, fastio::STATX_COPY_MASK)?;
+    if (stx.stx_mode as libc::mode_t & libc::S_IFMT) == libc::S_IFLNK {
         let target = std::fs::read_link(src)?;
         if exists(dst) {
             std::fs::remove_file(dst)?;
@@ -119,46 +268,81 @@ fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<bool> {
         std::os::unix::fs::symlink(target, dst)?;
         return Ok(true);
     }
-    let mut from = std::fs::File::open(src)?;
-    let tmp = dst.with_file_name(format!(".{}.rf-part", dst.file_name().unwrap_or_default().to_string_lossy()));
-    let mut to = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
-    let mut buf = vec![0u8; 1 << 20];
+
+    let from = std::fs::File::open(src)?;
     let limit = run.tracker.limit.load(Ordering::Relaxed);
-    let started = std::time::Instant::now();
-    let mut copied: u64 = 0;
-    loop {
-        if run.cancelled() {
-            drop(to);
-            let _ = std::fs::remove_file(&tmp);
-            return Ok(false);
-        }
-        let n = from.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        to.write_all(&buf[..n])?;
-        copied += n as u64;
-        run.add_bytes(n as u64);
-        // the speed limit from Settings (bytes per second, 0 = none)
-        if limit > 0 {
-            let should = Duration::from_secs_f64(copied as f64 / limit as f64);
-            if let Some(wait) = should.checked_sub(started.elapsed()) {
-                std::thread::sleep(wait);
+    let direct = std::fs::OpenOptions::new().write(true).create_new(true).open(dst);
+    match direct {
+        Ok(to) => {
+            let res = fastio::fast_copy_fd(
+                from.as_raw_fd(),
+                to.as_raw_fd(),
+                stx.stx_size,
+                limit,
+                &mut |n| run.add_bytes(n),
+                &|| run.cancelled(),
+            );
+            match res {
+                Ok(true) => {
+                    fastio::apply_fd_meta(to.as_raw_fd(), &stx);
+                    Ok(true)
+                }
+                Ok(false) => {
+                    drop(to);
+                    let _ = std::fs::remove_file(dst);
+                    Ok(false)
+                }
+                Err(e) => {
+                    drop(to);
+                    let _ = std::fs::remove_file(dst);
+                    Err(e)
+                }
             }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let tid = std::thread::current().id();
+            let tmp = dst.with_file_name(format!(
+                ".{}.rf-part-{:?}",
+                dst.file_name().unwrap_or_default().to_string_lossy(),
+                tid
+            ));
+            let to = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
+            let res = fastio::fast_copy_fd(
+                from.as_raw_fd(),
+                to.as_raw_fd(),
+                stx.stx_size,
+                limit,
+                &mut |n| run.add_bytes(n),
+                &|| run.cancelled(),
+            );
+            match res {
+                Ok(true) => {
+                    fastio::apply_fd_meta(to.as_raw_fd(), &stx);
+                    drop(to);
+                    if let Err(e) = std::fs::rename(&tmp, dst) {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                    Ok(true)
+                }
+                Ok(false) => {
+                    drop(to);
+                    let _ = std::fs::remove_file(&tmp);
+                    Ok(false)
+                }
+                Err(e) => {
+                    drop(to);
+                    let _ = std::fs::remove_file(&tmp);
+                    Err(e)
+                }
+            }
+        }
+        Err(e) => Err(e),
     }
-    to.set_permissions(std::fs::Permissions::from_mode(md.mode() & 0o7777))?;
-    if let (Ok(a), Ok(m)) = (md.accessed(), md.modified()) {
-        let _ = to.set_times(std::fs::FileTimes::new().set_accessed(a).set_modified(m));
-    }
-    to.sync_all().ok();
-    drop(to);
-    std::fs::rename(&tmp, dst)?;
-    Ok(true)
 }
 
 /// Copies `src` (file or folder) to `dst`, merging into a folder that is there. `Ok(false)`: cancelled.
-fn copy_tree(src: &Path, dst: &Path, run: &mut Run) -> bool {
+fn copy_tree(src: &Path, dst: &Path, run: &SharedRun) -> bool {
     if run.cancelled() {
         return false;
     }
@@ -169,43 +353,14 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run) -> bool {
             return true;
         }
     };
-    if md.is_dir() {
-        if !dst.is_dir() {
-            if exists(dst) {
-                if let Err(e) = std::fs::remove_file(dst) {
-                    run.fail(dst, &e);
-                    return true;
-                }
-            }
-            if let Err(e) = std::fs::create_dir(dst) {
-                run.fail(dst, &e);
-                return true;
-            }
-        }
-        run.step(src);
-        let entries: Vec<_> = match std::fs::read_dir(src) {
-            Ok(rd) => rd.flatten().map(|e| e.path()).collect(),
-            Err(e) => {
-                run.fail(src, &e);
-                return true;
-            }
-        };
-        for child in entries {
-            let Some(name) = child.file_name() else { continue };
-            if !copy_tree(&child, &dst.join(name), run) {
-                return false;
-            }
-        }
-        let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(md.mode() & 0o7777));
-        true
-    } else {
+    if !md.is_dir() {
         if dst.is_dir() && !md.file_type().is_symlink() {
             if let Err(e) = std::fs::remove_dir_all(dst) {
                 run.fail(dst, &e);
                 return true;
             }
         }
-        match copy_file(src, dst, run) {
+        return match copy_file(src, dst, run) {
             Ok(true) => {
                 run.step(src);
                 true
@@ -215,8 +370,140 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run) -> bool {
                 run.fail(src, &e);
                 true
             }
+        };
+    }
+
+    // Collect directories and files cleanly top-down so folders exist before parallel file copies.
+    let mut dir_modes: Vec<(PathBuf, u32)> = Vec::new();
+    let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut stack: Vec<(PathBuf, PathBuf, u32)> = vec![(src.to_path_buf(), dst.to_path_buf(), md.mode() & 0o7777)];
+
+    while let Some((s_dir, d_dir, mode)) = stack.pop() {
+        if run.cancelled() {
+            return false;
+        }
+        if !d_dir.is_dir() {
+            if exists(&d_dir) {
+                if let Err(e) = std::fs::remove_file(&d_dir) {
+                    run.fail(&d_dir, &e);
+                    continue;
+                }
+            }
+            if let Err(e) = std::fs::create_dir(&d_dir) {
+                run.fail(&d_dir, &e);
+                continue;
+            }
+        }
+        dir_modes.push((d_dir.clone(), mode));
+        run.step(&s_dir);
+
+        let Ok(fd) = fastio::open_dir_nofollow_path(&s_dir) else {
+            if let Err(e) = std::fs::read_dir(&s_dir) {
+                run.fail(&s_dir, &e);
+            }
+            continue;
+        };
+        let raw_fd = fd.as_raw_fd();
+        let res = fastio::for_each_dirent_fd(raw_fd, &mut |c_name, d_type| {
+            let name_os = OsStr::from_bytes(c_name.to_bytes());
+            let s_child = s_dir.join(name_os);
+            let d_child = d_dir.join(name_os);
+            match d_type {
+                libc::DT_DIR => {
+                    let sub_mode = fastio::statx_at(raw_fd, c_name, false, libc::STATX_MODE)
+                        .map_or(0o755, |s| (s.stx_mode as u32) & 0o7777);
+                    stack.push((s_child, d_child, sub_mode));
+                }
+                libc::DT_REG | libc::DT_LNK => {
+                    files.push((s_child, d_child));
+                }
+                _ => {
+                    if let Ok(stx) = fastio::statx_at(raw_fd, c_name, false, fastio::STATX_COPY_MASK) {
+                        if (stx.stx_mode as libc::mode_t & libc::S_IFMT) == libc::S_IFDIR {
+                            stack.push((s_child, d_child, (stx.stx_mode as u32) & 0o7777));
+                        } else {
+                            files.push((s_child, d_child));
+                        }
+                    } else {
+                        files.push((s_child, d_child));
+                    }
+                }
+            }
+            true
+        });
+        drop(fd);
+        if let Err(e) = res {
+            run.fail(&s_dir, &e);
         }
     }
+
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let limit = run.tracker.limit.load(Ordering::Relaxed);
+    let workers = if limit > 0 || files.len() <= 2 {
+        1
+    } else {
+        crate::fastcopy::threads_for_kind(crate::fastcopy::kind_for(dst), cores).min(files.len())
+    };
+
+    if workers <= 1 {
+        for (s_file, d_file) in &files {
+            if run.cancelled() {
+                return false;
+            }
+            if d_file.is_dir() && std::fs::symlink_metadata(s_file).is_ok_and(|m| !m.file_type().is_symlink()) {
+                if let Err(e) = std::fs::remove_dir_all(d_file) {
+                    run.fail(d_file, &e);
+                    continue;
+                }
+            }
+            match copy_file(s_file, d_file, run) {
+                Ok(true) => run.step(s_file),
+                Ok(false) => return false,
+                Err(e) => run.fail(s_file, &e),
+            }
+        }
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let aborted = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    while !aborted.load(Ordering::Relaxed) {
+                        if run.cancelled() {
+                            aborted.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((s_file, d_file)) = files.get(idx) else { break };
+                        if d_file.is_dir()
+                            && std::fs::symlink_metadata(s_file).is_ok_and(|m| !m.file_type().is_symlink())
+                        {
+                            if let Err(e) = std::fs::remove_dir_all(d_file) {
+                                run.fail(d_file, &e);
+                                continue;
+                            }
+                        }
+                        match copy_file(s_file, d_file, run) {
+                            Ok(true) => run.step(s_file),
+                            Ok(false) => {
+                                aborted.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            Err(e) => run.fail(s_file, &e),
+                        }
+                    }
+                });
+            }
+        });
+        if aborted.load(Ordering::Relaxed) {
+            return false;
+        }
+    }
+
+    for (d_dir, mode) in dir_modes.into_iter().rev() {
+        let _ = std::fs::set_permissions(d_dir, std::fs::Permissions::from_mode(mode));
+    }
+    true
 }
 
 fn remove_any(p: &Path) -> std::io::Result<()> {
@@ -324,7 +611,7 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
     for (src, _) in &plan {
         measure(src, &mut totals);
     }
-    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, errors: Vec::new() };
+    let run = SharedRun::new(tracker, totals.items, totals.bytes);
     tracker.bytes.set(0, totals.bytes);
     (tracker.on_progress)(0, totals.items.max(1), None);
 
@@ -335,9 +622,6 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
         if kind == Transfer::Move {
             // the same file system: a rename, at once (into an existing folder of the same name: merged below)
             if !dst.is_dir() || !src.is_dir() {
-                // A file renamed over a file replaces it in one step on Linux, so a rename that
-                // fails leaves the old file as it was; only a folder where a file goes (or the
-                // other way) has to go first, or the rename cannot work at all.
                 if exists(dst) && dst.is_dir() != src.is_dir() {
                     if let Err(e) = remove_any(dst) {
                         run.fail(dst, &e);
@@ -349,7 +633,10 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
                         let mut t = Totals::default();
                         measure(dst, &mut t);
                         run.drop_bytes(t.bytes);
-                        run.done_items = run.done_items.saturating_add(t.items.saturating_sub(1));
+                        let add = t.items.saturating_sub(1);
+                        if add > 0 {
+                            run.done_items.fetch_add(add, Ordering::Relaxed);
+                        }
                         run.step(dst);
                         tracker.results.lock().unwrap().push((src.clone(), dst.clone()));
                         continue;
@@ -362,20 +649,22 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
                 }
             }
         }
-        let before = run.errors.len();
-        if !copy_tree(src, dst, &mut run) {
+        let before = run.errors.lock().unwrap().len();
+        if !copy_tree(src, dst, &run) {
             return Ok(false);
         }
         tracker.results.lock().unwrap().push((src.clone(), dst.clone()));
         // a move across file systems removes the source only when all of it arrived
-        if kind == Transfer::Move && run.errors.len() == before {
+        if kind == Transfer::Move && run.errors.lock().unwrap().len() == before {
             if let Err(e) = remove_any(src) {
                 run.fail(src, &e);
             }
         }
     }
-    if !run.errors.is_empty() {
-        anyhow::bail!("{} item(s) failed:\n{}", run.errors.len(), run.errors.join("\n"));
+    run.finish_progress();
+    let errors = run.errors.into_inner().unwrap();
+    if !errors.is_empty() {
+        anyhow::bail!("{} item(s) failed:\n{}", errors.len(), errors.join("\n"));
     }
     Ok(true)
 }
@@ -384,54 +673,222 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
 // Delete and trash
 // ---------------------------------------------------------------------------------------------------------------------
 
-fn delete_tree(p: &Path, run: &mut Run) -> bool {
+fn count_items_fast(paths: &[PathBuf]) -> u32 {
+    let total = AtomicU64::new(0);
+    fn walk<'a>(path: PathBuf, total: &'a AtomicU64, scope: &rayon::Scope<'a>) {
+        let Ok(c_p) = fastio::path_to_cstring(&path) else { return };
+        let Ok(stx) = fastio::statx_at(libc::AT_FDCWD, &c_p, false, libc::STATX_TYPE) else { return };
+        total.fetch_add(1, Ordering::Relaxed);
+        if (stx.stx_mode as libc::mode_t & libc::S_IFMT) != libc::S_IFDIR {
+            return;
+        }
+        let Ok(fd) = fastio::open_dir_nofollow_path(&path) else { return };
+        let mut count = 0u64;
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        let _ = fastio::for_each_dirent_fd(fd.as_raw_fd(), &mut |c_name, d_type| {
+            count += 1;
+            let is_dir = match d_type {
+                libc::DT_DIR => true,
+                libc::DT_UNKNOWN => fastio::statx_at(fd.as_raw_fd(), c_name, false, libc::STATX_TYPE)
+                    .is_ok_and(|s| (s.stx_mode as libc::mode_t & libc::S_IFMT) == libc::S_IFDIR),
+                _ => false,
+            };
+            if is_dir {
+                subdirs.push(path.join(OsStr::from_bytes(c_name.to_bytes())));
+            }
+            true
+        });
+        drop(fd);
+        if count != 0 {
+            total.fetch_add(count, Ordering::Relaxed);
+        }
+        for sub in subdirs {
+            scope.spawn(move |s| walk(sub, total, s));
+        }
+    }
+    let total_ref = &total;
+    rayon::scope(|s| {
+        for p in paths {
+            let p = p.clone();
+            s.spawn(move |rs| walk(p, total_ref, rs));
+        }
+    });
+    total.load(Ordering::Relaxed).min(u32::MAX as u64) as u32
+}
+
+fn unlink_at_rel(dir_fd: RawFd, name: &CStr, parent_path: &Path, flags: i32, run: &SharedRun) {
+    let rc = unsafe { libc::unlinkat(dir_fd, name.as_ptr(), flags) };
+    if rc != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::NotFound {
+            run.fail(&parent_path.join(OsStr::from_bytes(name.to_bytes())), &e);
+        }
+    }
+}
+
+fn delete_dir_contents(dir_fd: RawFd, path: &Path, run: &SharedRun, threads: usize) -> bool {
     if run.cancelled() {
         return false;
     }
-    let md = match std::fs::symlink_metadata(p) {
-        Ok(m) => m,
-        Err(e) => {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                run.fail(p, &e);
-            }
-            return true;
-        }
+    let Ok(entries_opt) = fastio::read_dir_entries(dir_fd, &|| run.cancelled()) else {
+        return true;
     };
-    if md.is_dir() {
-        if let Ok(rd) = std::fs::read_dir(p) {
-            for e in rd.flatten() {
-                if !delete_tree(&e.path(), run) {
-                    return false;
+    let Some(entries) = entries_opt else {
+        return false;
+    };
+
+    let mut subdirs: Vec<CString> = Vec::new();
+    let mut files: Vec<CString> = Vec::new();
+    for (c_name, d_type) in entries {
+        let is_dir = match d_type {
+            libc::DT_DIR => true,
+            libc::DT_UNKNOWN => fastio::statx_at(dir_fd, &c_name, false, libc::STATX_TYPE)
+                .is_ok_and(|s| (s.stx_mode as libc::mode_t & libc::S_IFMT) == libc::S_IFDIR),
+            _ => false,
+        };
+        if is_dir {
+            subdirs.push(c_name);
+        } else {
+            files.push(c_name);
+        }
+    }
+
+    if threads > 1 && files.len() > 128 {
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        files.par_chunks(64).for_each(|chunk| {
+            if cancelled.load(Ordering::Relaxed) || run.cancelled() {
+                cancelled.store(true, Ordering::Relaxed);
+                return;
+            }
+            for c_name in chunk {
+                unlink_at_rel(dir_fd, c_name, path, 0, run);
+            }
+            run.add_items(chunk.len() as u32, Some(path));
+        });
+        if cancelled.load(Ordering::Relaxed) {
+            return false;
+        }
+    } else if !files.is_empty() {
+        for chunk in files.chunks(64) {
+            if run.cancelled() {
+                return false;
+            }
+            for c_name in chunk {
+                unlink_at_rel(dir_fd, c_name, path, 0, run);
+            }
+            run.add_items(chunk.len() as u32, Some(path));
+        }
+    }
+
+    if threads > 1 && subdirs.len() > 1 {
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        subdirs.par_iter().for_each(|sub_name| {
+            if cancelled.load(Ordering::Relaxed) || run.cancelled() {
+                cancelled.store(true, Ordering::Relaxed);
+                return;
+            }
+            let sub_path = path.join(OsStr::from_bytes(sub_name.to_bytes()));
+            match fastio::open_dir_nofollow_at(dir_fd, sub_name) {
+                Ok(sub_fd) => {
+                    let ok = delete_dir_contents(sub_fd.as_raw_fd(), &sub_path, run, threads);
+                    drop(sub_fd);
+                    if !ok {
+                        cancelled.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    unlink_at_rel(dir_fd, sub_name, path, libc::AT_REMOVEDIR, run);
+                    run.step(&sub_path);
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => run.fail(&sub_path, &e),
+            }
+        });
+        if cancelled.load(Ordering::Relaxed) {
+            return false;
+        }
+    } else {
+        for sub_name in &subdirs {
+            if run.cancelled() {
+                return false;
+            }
+            let sub_path = path.join(OsStr::from_bytes(sub_name.to_bytes()));
+            match fastio::open_dir_nofollow_at(dir_fd, sub_name) {
+                Ok(sub_fd) => {
+                    let ok = delete_dir_contents(sub_fd.as_raw_fd(), &sub_path, run, threads);
+                    drop(sub_fd);
+                    if !ok {
+                        return false;
+                    }
+                    unlink_at_rel(dir_fd, sub_name, path, libc::AT_REMOVEDIR, run);
+                    run.step(&sub_path);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => run.fail(&sub_path, &e),
             }
         }
-        if let Err(e) = std::fs::remove_dir(p) {
-            run.fail(p, &e);
-        }
-    } else if let Err(e) = std::fs::remove_file(p) {
-        run.fail(p, &e);
-    } else {
-        run.add_bytes(md.len());
     }
-    run.step(p);
+
     true
 }
 
-pub fn delete_permanent(paths: &[PathBuf], tracker: &Tracker) -> anyhow::Result<bool> {
-    let mut totals = Totals::default();
-    for p in paths {
-        measure(p, &mut totals);
+pub fn delete_permanent_parallel(paths: &[PathBuf], tracker: &Tracker, threads: usize) -> anyhow::Result<bool> {
+    if paths.is_empty() {
+        return Ok(true);
     }
-    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, errors: Vec::new() };
+    let total_items = count_items_fast(paths);
+    let run = SharedRun::new(tracker, total_items, 0);
+    (tracker.on_progress)(0, total_items.max(1), None);
+
     for p in paths {
-        if !delete_tree(p, &mut run) {
+        if run.cancelled() {
             return Ok(false);
         }
+        let md = match std::fs::symlink_metadata(p) {
+            Ok(m) => m,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    run.fail(p, &e);
+                }
+                continue;
+            }
+        };
+        if md.is_dir() {
+            match fastio::open_dir_nofollow_path(p) {
+                Ok(fd) => {
+                    let ok = delete_dir_contents(fd.as_raw_fd(), p, &run, threads);
+                    drop(fd);
+                    if !ok {
+                        return Ok(false);
+                    }
+                    if let Err(e) = std::fs::remove_dir(p)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        run.fail(p, &e);
+                    }
+                    run.step(p);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => run.fail(p, &e),
+            }
+        } else {
+            if let Err(e) = std::fs::remove_file(p)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                run.fail(p, &e);
+            }
+            run.step(p);
+        }
     }
-    if !run.errors.is_empty() {
-        anyhow::bail!("{} item(s) could not be deleted:\n{}", run.errors.len(), run.errors.join("\n"));
+    run.finish_progress();
+    let errors = run.errors.into_inner().unwrap();
+    if !errors.is_empty() {
+        anyhow::bail!("{} item(s) could not be deleted:\n{}", errors.len(), errors.join("\n"));
     }
     Ok(true)
+}
+
+pub fn delete_permanent(paths: &[PathBuf], tracker: &Tracker) -> anyhow::Result<bool> {
+    delete_permanent_parallel(paths, tracker, crate::fastdelete::threads_for(paths))
 }
 
 /// Moves `paths` into `trash` (rf-core's freedesktop implementation), reporting each one like
@@ -441,7 +898,7 @@ fn trash_into(trash: &rf_core::freedesktop_trash::Trash, paths: &[PathBuf], trac
     for p in paths {
         measure(p, &mut totals);
     }
-    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, errors: Vec::new() };
+    let run = SharedRun::new(tracker, totals.items, totals.bytes);
     tracker.bytes.set(0, totals.bytes);
     (tracker.on_progress)(0, totals.items.max(1), None);
     for p in paths {
@@ -454,7 +911,10 @@ fn trash_into(trash: &rf_core::freedesktop_trash::Trash, paths: &[PathBuf], trac
         match trash.trash(std::slice::from_ref(p)).pop() {
             Some((_, Ok(dest))) => {
                 tracker.results.lock().unwrap().push((p.clone(), dest));
-                run.done_items = run.done_items.saturating_add(one.items.saturating_sub(1));
+                let add = one.items.saturating_sub(1);
+                if add > 0 {
+                    run.done_items.fetch_add(add, Ordering::Relaxed);
+                }
                 run.add_bytes(one.bytes);
                 run.step(p);
             }
@@ -465,8 +925,10 @@ fn trash_into(trash: &rf_core::freedesktop_trash::Trash, paths: &[PathBuf], trac
             None => {}
         }
     }
-    if !run.errors.is_empty() {
-        anyhow::bail!("{} item(s) could not be moved to the trash:\n{}", run.errors.len(), run.errors.join("\n"));
+    run.finish_progress();
+    let errors = run.errors.into_inner().unwrap();
+    if !errors.is_empty() {
+        anyhow::bail!("{} item(s) could not be moved to the trash:\n{}", errors.len(), errors.join("\n"));
     }
     Ok(true)
 }
@@ -701,6 +1163,62 @@ mod tests {
         }));
         assert!(transfer(Transfer::Move, &[src], &d.join("out"), &t).is_err());
         assert_eq!(std::fs::read(d.join("out/a")).unwrap(), b"old", "a failed move leaves the destination as it was");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn parallel_copy_preserves_files_modes_and_symlinks() {
+        let d = scratch("parcopy");
+        let src = d.join("src");
+        for sub in 0..4 {
+            let s = src.join(format!("s{sub}"));
+            std::fs::create_dir_all(&s).unwrap();
+            for i in 0..20 {
+                let p = s.join(format!("f_{i:02}.bin"));
+                std::fs::write(&p, vec![(sub * 10 + i) as u8; 1024]).unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+            }
+        }
+        std::os::unix::fs::symlink("s0/f_00.bin", src.join("link.bin")).unwrap();
+        let out = d.join("out");
+        let t = tracker();
+        assert!(transfer(Transfer::Copy, &[src], &out, &t).unwrap());
+        assert_eq!(std::fs::read(out.join("src/s3/f_19.bin")).unwrap(), vec![49u8; 1024]);
+        assert_eq!(std::fs::read_link(out.join("src/link.bin")).unwrap(), PathBuf::from("s0/f_00.bin"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn parallel_delete_removes_large_nested_tree() {
+        let d = scratch("pardel");
+        let target = d.join("tree");
+        for sub in 0..5 {
+            let s = target.join(format!("d{sub}"));
+            std::fs::create_dir_all(&s).unwrap();
+            for i in 0..160 {
+                std::fs::write(s.join(format!("f_{i:03}.txt")), b"z").unwrap();
+            }
+        }
+        let t = tracker();
+        assert!(delete_permanent_parallel(std::slice::from_ref(&target), &t, 4).unwrap());
+        assert!(!target.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn fileops_rename_works_and_rejects_bad_or_conflicting_names() {
+        let d = scratch("fnrename");
+        let a = d.join("a.txt");
+        let b = d.join("b.txt");
+        std::fs::write(&a, b"1").unwrap();
+        std::fs::write(&b, b"2").unwrap();
+        assert!(crate::fileops::rename(&a, "a.txt").unwrap());
+        assert!(crate::fileops::rename(&a, "b.txt").is_err());
+        assert!(crate::fileops::rename(&a, "../evil").is_err());
+        assert!(crate::fileops::rename(&a, "").is_err());
+        assert!(crate::fileops::rename(&a, "c.txt").unwrap());
+        assert!(!a.exists());
+        assert_eq!(std::fs::read(d.join("c.txt")).unwrap(), b"1");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
