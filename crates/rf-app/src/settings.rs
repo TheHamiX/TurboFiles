@@ -3358,10 +3358,17 @@ pub fn apply_component_theme(cx: &mut App) {
         } else {
             ui_default
         };
+        let ui: gpui::SharedString = chosen_ui.into();
+        let mono: gpui::SharedString = mono_default.into();
         Theme::update(cx, |t| {
-            t.font_family = chosen_ui.into();
-            t.mono_font_family = mono_default.into();
+            t.font_family = ui.clone();
+            t.mono_font_family = mono.clone();
         });
+        if cx.has_global::<gpui_kit::base::Theme>() {
+            let bt = gpui_kit::base::Theme::global_mut(cx);
+            bt.tokens.typography.sans = ui;
+            bt.tokens.typography.mono = mono;
+        }
     }
 }
 
