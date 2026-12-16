@@ -110,6 +110,65 @@ impl Write for Tee {
     }
 }
 
+/// Registers `builder` as the global logger, filtering out expected Linux startup font probe
+/// warnings from `gpui_kit::init` before `settings::apply_component_theme` applies the
+/// resolved system fonts.
+pub fn init_logger(builder: &mut env_logger::Builder) {
+    #[cfg(not(target_os = "linux"))]
+    {
+        builder.init();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let logger = builder.build();
+        let max = logger.filter();
+        if log::set_boxed_logger(Box::new(LinuxFilterLogger(logger))).is_ok() {
+            log::set_max_level(max);
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn suppress_linux_startup_font_probe(level: log::Level, target: &str, msg: &str) -> bool {
+    if level != log::Level::Warn {
+        return false;
+    }
+    // `gpui-pre-linux` maps `.SystemUIFont` to `"IBM Plex Sans"` and `gpui-base` defaults Linux
+    // monospace to `"DejaVu Sans Mono"`; `gpui_kit::init` probes both before our theme sets
+    // the distro's actual installed fonts.
+    (target == "gpui::text_system" && msg.contains("\".SystemUIFont\""))
+        || (target == "gpui_component::theme::mono_font" && msg.contains("DejaVu Sans Mono"))
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxFilterLogger(env_logger::Logger);
+
+#[cfg(target_os = "linux")]
+impl log::Log for LinuxFilterLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        self.0.enabled(metadata)
+    }
+
+    fn log(&self, record: &log::Record) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        if record.level() == log::Level::Warn
+            && matches!(record.target(), "gpui::text_system" | "gpui_component::theme::mono_font")
+        {
+            let msg = record.args().to_string();
+            if suppress_linux_startup_font_probe(record.level(), record.target(), &msg) {
+                return;
+            }
+        }
+        self.0.log(record);
+    }
+
+    fn flush(&self) {
+        self.0.flush();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,5 +201,35 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
         drop(t);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suppresses_only_linux_startup_font_probes() {
+        assert!(suppress_linux_startup_font_probe(
+            log::Level::Warn,
+            "gpui::text_system",
+            "failed to load font Font { family: \".SystemUIFont\", weight: FontWeight(400.0) }: no font found"
+        ));
+        assert!(suppress_linux_startup_font_probe(
+            log::Level::Warn,
+            "gpui_component::theme::mono_font",
+            "Monospace font \"DejaVu Sans Mono\" is not installed, using \"Noto Sans Mono\" instead."
+        ));
+
+        assert!(!suppress_linux_startup_font_probe(
+            log::Level::Warn,
+            "gpui::text_system",
+            "failed to load font Font { family: \"SomeMissingFont\" }: no font found"
+        ));
+        assert!(!suppress_linux_startup_font_probe(
+            log::Level::Error,
+            "gpui::text_system",
+            "failed to load font Font { family: \".SystemUIFont\" }"
+        ));
+        assert!(!suppress_linux_startup_font_probe(
+            log::Level::Warn,
+            "rf_app::settings",
+            "Monospace font \"DejaVu Sans Mono\" is not installed"
+        ));
     }
 }

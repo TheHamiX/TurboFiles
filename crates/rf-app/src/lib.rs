@@ -984,11 +984,12 @@ pub fn main() {
     // RUST_LOG, or with log-filter.txt in the settings folder (`logfile::filter_override`: the shell host the guard starts gets no
     // RUST_LOG of ours). The hybrid renderer (gpui_windows) logs its GPU/CPU switches at info level.
     let filter = std::env::var("RUST_LOG").ok().filter(|f| !f.trim().is_empty()).or_else(logfile::filter_override).unwrap_or_else(|| "warn,gpui_windows=info,rustyfiles::start=info".to_string());
-    env_logger::Builder::new()
+    let mut log_builder = env_logger::Builder::new();
+    log_builder
         .parse_filters(&filter)
         .target(env_logger::Target::Pipe(Box::new(logfile::Tee::new())))
-        .format_timestamp_millis()
-        .init();
+        .format_timestamp_millis();
+    logfile::init_logger(&mut log_builder);
     start_mark("logging");
     // before any desktop of ours runs: Explorer's icons left hidden by a dock that was killed are shown again (issue 2782)
     shell::cover::recover_explorer_icons();

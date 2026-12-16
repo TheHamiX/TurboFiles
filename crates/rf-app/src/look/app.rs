@@ -204,10 +204,11 @@ pub fn main() {
     rf_win::thumbs::keep_gdiplus_alive();
     // Into rustyfiles.log too, as the app's own lines (the file takes lines from several processes). WHY (issue 660): DirectLook has no
     // console, so its warnings went to a stderr nobody reads; "no audio-related lines in the log" while its sound failed to open.
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
+    let mut log_builder = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"));
+    log_builder
         .target(env_logger::Target::Pipe(Box::new(crate::logfile::Tee::new())))
-        .format_timestamp_millis()
-        .init();
+        .format_timestamp_millis();
+    crate::logfile::init_logger(&mut log_builder);
     crate::background::DIRECTLOOK_PROCESS.store(true, std::sync::atomic::Ordering::Relaxed);
 
     let raw: Vec<String> = std::env::args().skip(1).collect();
