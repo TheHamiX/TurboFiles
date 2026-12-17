@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use libadwaita as adw;
 use adw::prelude::*;
-use adw::{glib, gtk};
+use adw::{gio, glib, gtk};
 
 use crate::model::{EntryData, format_date, format_size, icon_for_entry};
 
@@ -930,6 +930,146 @@ pub fn show_disk_usage_dialog(
     dialog.present(Some(parent));
 }
 
+pub fn show_open_with_dialog(
+    parent: &adw::ApplicationWindow,
+    path: PathBuf,
+    toast_overlay: &adw::ToastOverlay,
+) {
+    let dialog = adw::Dialog::builder()
+        .title("Open With")
+        .content_width(420)
+        .content_height(520)
+        .build();
+
+    let toolbar = adw::ToolbarView::new();
+    let header = adw::HeaderBar::builder()
+        .show_end_title_buttons(false)
+        .show_start_title_buttons(false)
+        .build();
+    toolbar.add_top_bar(&header);
+
+    let root_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(10)
+        .margin_start(14)
+        .margin_end(14)
+        .margin_top(8)
+        .margin_bottom(14)
+        .build();
+
+    let filename = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let subtitle = gtk::Label::builder()
+        .label(&format!("Choose an application for \"{filename}\""))
+        .xalign(0.0)
+        .wrap(true)
+        .build();
+    subtitle.add_css_class("dim-label");
+    subtitle.add_css_class("caption");
+    root_box.append(&subtitle);
+
+    let search_entry = gtk::SearchEntry::builder()
+        .placeholder_text("Filter applications…")
+        .hexpand(true)
+        .build();
+    root_box.append(&search_entry);
+
+    let list_box = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .build();
+    list_box.add_css_class("boxed-list");
+    let scroll = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .child(&list_box)
+        .build();
+    root_box.append(&scroll);
+
+    let mut apps: Vec<gio::AppInfo> = gio::AppInfo::all()
+        .into_iter()
+        .filter(|a| a.should_show())
+        .collect();
+    apps.sort_by_key(|a| a.display_name().to_lowercase());
+
+    let dlg_close = dialog.clone();
+    let toast_ref = toast_overlay.clone();
+    let populate = Rc::new(move |filter: &str| {
+        while let Some(child) = list_box.first_child() {
+            list_box.remove(&child);
+        }
+        let needle = filter.trim().to_lowercase();
+        for app in &apps {
+            let name = app.display_name();
+            if !needle.is_empty() && !name.to_lowercase().contains(&needle) {
+                continue;
+            }
+            let row_box = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(10)
+                .margin_top(6)
+                .margin_bottom(6)
+                .margin_start(8)
+                .margin_end(8)
+                .build();
+            let icon = match app.icon() {
+                Some(gicon) => gtk::Image::from_gicon(&gicon),
+                None => gtk::Image::from_icon_name("application-x-executable"),
+            };
+            icon.set_pixel_size(28);
+            row_box.append(&icon);
+            let lbl = gtk::Label::builder()
+                .label(name)
+                .xalign(0.0)
+                .hexpand(true)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .build();
+            row_box.append(&lbl);
+            let row = gtk::ListBoxRow::builder()
+                .activatable(true)
+                .selectable(false)
+                .child(&row_box)
+                .build();
+            let app_launch = app.clone();
+            let path_launch = path.clone();
+            let dlg_l = dlg_close.clone();
+            let toast_l = toast_ref.clone();
+            row.connect_activate(move |_| {
+                let file = gio::File::for_path(&path_launch);
+                match app_launch.launch(&[file], None::<&gio::AppLaunchContext>) {
+                    Ok(()) => {
+                        dlg_l.close();
+                    }
+                    Err(e) => {
+                        toast_l.add_toast(adw::Toast::new(&format!("Could not open: {e}")));
+                    }
+                }
+            });
+            list_box.append(&row);
+        }
+        if list_box.first_child().is_none() {
+            let empty = gtk::Label::builder()
+                .label("No matching applications")
+                .margin_top(20)
+                .margin_bottom(20)
+                .build();
+            empty.add_css_class("dim-label");
+            list_box.append(&empty);
+        }
+    });
+
+    populate("");
+    let populate_ref = populate.clone();
+    search_entry.connect_search_changed(move |se| {
+        populate_ref(&se.text());
+    });
+
+    toolbar.set_content(Some(&root_box));
+    dialog.set_child(Some(&toolbar));
+    dialog.present(Some(parent));
+    search_entry.grab_focus();
+}
+
 pub fn show_shortcuts_dialog(parent: &adw::ApplicationWindow) {
     let dialog = adw::PreferencesDialog::builder()
         .title("Keyboard Shortcuts")
@@ -956,6 +1096,7 @@ pub fn show_shortcuts_dialog(parent: &adw::ApplicationWindow) {
             ("Parent Folder", "Alt+Up"),
             ("Edit Location Bar", "Ctrl+L"),
             ("New Tab / Close Tab", "Ctrl+T / Ctrl+W"),
+            ("Reopen Closed Tab", "Ctrl+Shift+T"),
             ("Toggle Split View", "F3"),
             ("Toggle Sidebar", "F9"),
             ("Bookmark Current Folder", "Ctrl+D"),
@@ -971,6 +1112,7 @@ pub fn show_shortcuts_dialog(parent: &adw::ApplicationWindow) {
             ("List View / Grid View", "Ctrl+1 / Ctrl+2"),
             ("Zoom In / Out / Reset", "Ctrl++ / Ctrl+- / Ctrl+0"),
             ("Show Hidden Files", "Ctrl+H"),
+            ("Preferences", "Ctrl+,"),
         ],
     );
     add_group(
@@ -994,13 +1136,13 @@ pub fn show_shortcuts_dialog(parent: &adw::ApplicationWindow) {
 pub fn show_about(parent: &adw::ApplicationWindow) {
     let about = adw::AboutDialog::builder()
         .application_name("RusFiles")
-        .application_icon("system-file-manager")
-        .version("2.0.0")
+        .application_icon("io.github.thehamix.RusFiles")
+        .version("2.2.0")
         .developer_name("TheHamiX")
         .license_type(gtk::License::Gpl30)
         .website("https://github.com/TheHamiX/TurboFiles")
         .issue_url("https://github.com/TheHamiX/TurboFiles/issues")
-        .comments("Native GNOME / Fedora file manager redesigned in Rust with GTK4, Libadwaita, async thumbnails, Quick Look, Live Inspector, Bulk Rename, Archive creation, Disk Usage Analyzer, getdents64+statx listing, and FICLONE/copy_file_range transfers.")
+        .comments("Native GNOME / Fedora file manager redesigned in Rust with GTK4, Libadwaita, live inotify folder refresh, Preferences dialog, Open With picker, reopen closed tab, async thumbnails, Quick Look, Live Inspector, Bulk Rename, Archive creation, Disk Usage Analyzer, getdents64+statx listing, and FICLONE/copy_file_range transfers.")
         .build();
     about.present(Some(parent));
 }

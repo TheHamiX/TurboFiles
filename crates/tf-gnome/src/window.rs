@@ -5,6 +5,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use libadwaita as adw;
 use adw::prelude::*;
@@ -63,6 +65,7 @@ struct WindowState {
     sidebar_rows: Rc<RefCell<Vec<Location>>>,
     split_view: adw::NavigationSplitView,
     guard_chrome: Rc<Cell<bool>>,
+    closed_tabs: Rc<RefCell<Vec<Location>>>,
 }
 
 impl WindowState {
@@ -73,6 +76,15 @@ impl WindowState {
     fn active_pane(&self) -> Option<FilePane> {
         let page = self.active_tab_page()?;
         self.tabs.borrow().get(&page).map(TabState::active_pane)
+    }
+
+    fn reopen_closed_tab(&self) {
+        let loc = self.closed_tabs.borrow_mut().pop();
+        if let Some(loc) = loc {
+            self.open_tab(loc);
+        } else {
+            self.toast_overlay.add_toast(adw::Toast::new("No closed tab to reopen"));
+        }
     }
 
     fn sync_chrome(&self) {
@@ -125,6 +137,15 @@ impl WindowState {
             let first = sel.first().cloned();
             let bytes: u64 = sel.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
             self.inspector.update_for_selection(first, sel.len(), bytes);
+
+            let selected_index = self.sidebar_rows.borrow().iter().position(|row_loc| row_loc == &loc);
+            if let Some(index) = selected_index {
+                if let Some(row) = self.sidebar_list.row_at_index(index as i32) {
+                    self.sidebar_list.select_row(Some(&row));
+                }
+            } else {
+                self.sidebar_list.unselect_all();
+            }
         }
         self.guard_chrome.set(false);
     }
@@ -275,19 +296,152 @@ impl WindowState {
                 .active_pane()
                 .map(|p| p.grid_icon_size())
                 .unwrap_or_else(|| self.settings.borrow().grid_icon_size);
-            (cur + delta).clamp(48, 144)
+            cur + delta
         };
+        self.set_icon_size_all(next);
+    }
+
+    fn set_icon_size_all(&self, px: i32) {
+        let clamped = px.clamp(48, 144);
         {
             let mut cfg = self.settings.borrow_mut();
-            cfg.grid_icon_size = next;
+            cfg.grid_icon_size = clamped;
             cfg.save();
         }
         for ts in self.tabs.borrow().values() {
-            ts.primary.set_grid_icon_size(next);
+            ts.primary.set_grid_icon_size(clamped);
             if let Some(sec) = &ts.secondary {
-                sec.set_grid_icon_size(next);
+                sec.set_grid_icon_size(clamped);
             }
         }
+    }
+
+    fn open_preferences(&self) {
+        let dialog = adw::PreferencesDialog::builder()
+            .title("Preferences")
+            .build();
+        let page = adw::PreferencesPage::new();
+
+        let appearance = adw::PreferencesGroup::builder().title("Appearance").build();
+
+        let theme_row = adw::ComboRow::builder()
+            .title("Theme")
+            .subtitle("Window colors follow this setting")
+            .model(&gtk::StringList::new(&["System Default", "Light", "Dark"]))
+            .build();
+        theme_row.set_selected(match self.settings.borrow().theme.as_str() {
+            "light" => 1,
+            "dark" => 2,
+            _ => 0,
+        });
+        let st = self.clone();
+        theme_row.connect_selected_notify(move |row| {
+            let theme = match row.selected() {
+                1 => "light",
+                2 => "dark",
+                _ => "system",
+            };
+            let mut cfg = st.settings.borrow_mut();
+            cfg.theme = theme.to_string();
+            cfg.apply_theme();
+            cfg.save();
+        });
+        appearance.add(&theme_row);
+
+        let view_row = adw::ComboRow::builder()
+            .title("Default View")
+            .subtitle("List shows details, Grid shows thumbnails")
+            .model(&gtk::StringList::new(&["List", "Grid"]))
+            .build();
+        view_row.set_selected(match *self.view_mode.borrow() {
+            ViewMode::List => 0,
+            ViewMode::Grid => 1,
+        });
+        let st = self.clone();
+        view_row.connect_selected_notify(move |row| {
+            let mode = if row.selected() == 1 { ViewMode::Grid } else { ViewMode::List };
+            st.set_view_mode_all(mode);
+        });
+        appearance.add(&view_row);
+
+        const SIZES: [i32; 4] = [48, 72, 96, 128];
+        let cur_size = self.settings.borrow().grid_icon_size;
+        let size_idx = SIZES
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, s)| (cur_size - **s).abs())
+            .map(|(i, _)| i)
+            .unwrap_or(1);
+        let size_row = adw::ComboRow::builder()
+            .title("Icon Size")
+            .model(&gtk::StringList::new(&[
+                "Small (48 px)",
+                "Medium (72 px)",
+                "Large (96 px)",
+                "Extra Large (128 px)",
+            ]))
+            .build();
+        size_row.set_selected(size_idx as u32);
+        let st = self.clone();
+        size_row.connect_selected_notify(move |row| {
+            let px = SIZES.get(row.selected() as usize).copied().unwrap_or(DEFAULT_ICON_SIZE);
+            st.set_icon_size_all(px);
+        });
+        appearance.add(&size_row);
+        page.add(&appearance);
+
+        let behavior = adw::PreferencesGroup::builder().title("Behavior").build();
+        let hidden_row = adw::SwitchRow::builder()
+            .title("Show Hidden Files")
+            .subtitle("Display files and folders that start with a dot")
+            .active(self.settings.borrow().show_hidden)
+            .build();
+        let st = self.clone();
+        hidden_row.connect_active_notify(move |row| {
+            let show = row.is_active();
+            {
+                let mut cfg = st.settings.borrow_mut();
+                if cfg.show_hidden == show {
+                    return;
+                }
+                cfg.show_hidden = show;
+                cfg.save();
+            }
+            let panes: Vec<FilePane> = st
+                .tabs
+                .borrow()
+                .values()
+                .flat_map(|ts| {
+                    let mut v = vec![ts.primary.clone()];
+                    if let Some(sec) = &ts.secondary {
+                        v.push(sec.clone());
+                    }
+                    v
+                })
+                .collect();
+            for pane in panes {
+                pane.set_show_hidden(show);
+            }
+        });
+        behavior.add(&hidden_row);
+
+        let inspector_row = adw::SwitchRow::builder()
+            .title("Live Inspector")
+            .subtitle("Show the preview and details sidebar")
+            .active(self.settings.borrow().show_inspector)
+            .build();
+        let st = self.clone();
+        inspector_row.connect_active_notify(move |row| {
+            let show = row.is_active();
+            if st.btn_inspector.is_active() != show {
+                st.btn_inspector.set_active(show);
+            }
+        });
+        behavior.add(&inspector_row);
+        page.add(&behavior);
+
+        dialog.add(&page);
+        dialog.present(Some(&self.window));
     }
 
     fn toggle_bookmark_path(&self, dir: PathBuf) {
@@ -312,6 +466,25 @@ impl WindowState {
     }
 
     fn refresh_sidebar(&self) {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let drives = ops::load_drives();
+            let trash_full = ops::trash_item_count().unwrap_or(false);
+            let _ = tx.send((drives, trash_full));
+        });
+
+        let state = self.clone();
+        glib::timeout_add_local(Duration::from_millis(32), move || {
+            if let Ok((drives, trash_full)) = rx.try_recv() {
+                state.populate_sidebar(drives, trash_full);
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+    }
+
+    fn populate_sidebar(&self, drives: Vec<rf_linux::drives::Drive>, trash_full: bool) {
         while let Some(row) = self.sidebar_list.first_child() {
             self.sidebar_list.remove(&row);
         }
@@ -327,6 +500,7 @@ impl WindowState {
                 .margin_start(4)
                 .margin_end(4)
                 .build();
+            row_box.add_css_class("sidebar-place");
             let img = gtk::Image::from_icon_name(icon);
             let lbl = gtk::Label::builder().label(label).xalign(0.0).hexpand(true).build();
             row_box.append(&img);
@@ -354,7 +528,7 @@ impl WindowState {
         if let Some(p) = dirs::video_dir().filter(|p| p.exists()) {
             add_place(&self.sidebar_list, &mut locs, "Videos", "folder-videos-symbolic", Location::Dir(p));
         }
-        let trash_icon = if ops::trash_item_count().unwrap_or(false) {
+        let trash_icon = if trash_full {
             "user-trash-full-symbolic"
         } else {
             "user-trash-symbolic"
@@ -376,6 +550,7 @@ impl WindowState {
             let title = gtk::Label::builder().label("Bookmarks").xalign(0.0).build();
             title.add_css_class("heading");
             title.add_css_class("dim-label");
+            title.add_css_class("sidebar-section-title");
             sep_box.append(&title);
             hdr.set_child(Some(&sep_box));
             self.sidebar_list.append(&hdr);
@@ -390,6 +565,7 @@ impl WindowState {
                     .margin_start(4)
                     .margin_end(2)
                     .build();
+                row_box.add_css_class("sidebar-bookmark");
                 row_box.append(&gtk::Image::from_icon_name("starred-symbolic"));
                 let name = bm
                     .file_name()
@@ -424,7 +600,6 @@ impl WindowState {
         }
 
         // Devices & Mounts section
-        let drives = ops::load_drives();
         if !drives.is_empty() {
             let hdr = gtk::ListBoxRow::builder().selectable(false).activatable(false).build();
             let sep_box = gtk::Box::builder()
@@ -438,6 +613,7 @@ impl WindowState {
             let title = gtk::Label::builder().label("Devices & Mounts").xalign(0.0).build();
             title.add_css_class("heading");
             title.add_css_class("dim-label");
+            title.add_css_class("sidebar-section-title");
             sep_box.append(&title);
             hdr.set_child(Some(&sep_box));
             self.sidebar_list.append(&hdr);
@@ -457,6 +633,7 @@ impl WindowState {
                     .margin_start(4)
                     .margin_end(4)
                     .build();
+                vbox.add_css_class("sidebar-drive");
                 let top = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(10).build();
                 top.append(&gtk::Image::from_icon_name(icon));
                 let name_lbl = gtk::Label::builder()
@@ -487,6 +664,7 @@ impl WindowState {
         }
 
         *self.sidebar_rows.borrow_mut() = locs;
+        self.sync_chrome();
     }
 }
 
@@ -507,7 +685,7 @@ pub fn build_window(app: &adw::Application, initial_dir: PathBuf) -> adw::Applic
     // Sidebar
     let sidebar_toolbar = adw::ToolbarView::new();
     let sidebar_header = adw::HeaderBar::new();
-    let sidebar_title = adw::WindowTitle::new("RusFiles", "v2.0");
+    let sidebar_title = adw::WindowTitle::new("RusFiles", "v2.2");
     sidebar_header.set_title_widget(Some(&sidebar_title));
     let btn_refresh_drives = gtk::Button::builder()
         .icon_name("view-refresh-symbolic")
@@ -671,6 +849,7 @@ pub fn build_window(app: &adw::Application, initial_dir: PathBuf) -> adw::Applic
         sidebar_rows: Rc::new(RefCell::new(Vec::new())),
         split_view: split_view.clone(),
         guard_chrome: Rc::new(Cell::new(false)),
+        closed_tabs: Rc::new(RefCell::new(Vec::new())),
     };
 
     state.refresh_sidebar();
@@ -827,7 +1006,15 @@ fn wire_window_signals(
         if tv.n_pages() <= 1 {
             return glib::Propagation::Stop;
         }
-        st.tabs.borrow_mut().remove(page);
+        let mut map = st.tabs.borrow_mut();
+        if let Some(ts) = map.remove(page) {
+            let mut closed = st.closed_tabs.borrow_mut();
+            if closed.len() >= 12 {
+                closed.remove(0);
+            }
+            closed.push(ts.primary.location());
+        }
+        drop(map);
         glib::Propagation::Proceed
     });
 }
@@ -837,6 +1024,7 @@ fn build_primary_menu() -> gio::Menu {
 
     let s1 = gio::Menu::new();
     s1.append(Some("New Folder…"), Some("win.new-folder"));
+    s1.append(Some("Reopen Closed Tab"), Some("win.reopen-tab"));
     s1.append(Some("New Empty File…"), Some("win.new-file"));
     s1.append(Some("Open in Terminal"), Some("win.open-terminal"));
     menu.append_section(None, &s1);
@@ -869,6 +1057,7 @@ fn build_primary_menu() -> gio::Menu {
     menu.append_submenu(Some("Appearance"), &theme_menu);
 
     let s2 = gio::Menu::new();
+    s2.append(Some("Preferences…"), Some("win.preferences"));
     s2.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
     s2.append(Some("About RusFiles"), Some("win.about"));
     menu.append_section(None, &s2);
@@ -979,6 +1168,16 @@ fn install_window_actions(state: &WindowState) {
     });
     state.window.add_action(&act_theme);
 
+    let st = state.clone();
+    add_simple("preferences", Box::new(move || {
+        st.open_preferences();
+    }));
+
+    let st = state.clone();
+    add_simple("reopen-tab", Box::new(move || {
+        st.reopen_closed_tab();
+    }));
+
     let win_sc = state.window.clone();
     add_simple("shortcuts", Box::new(move || {
         dialogs::show_shortcuts_dialog(&win_sc);
@@ -999,13 +1198,26 @@ fn install_shortcuts(state: &WindowState) {
         let is_alt = mods.contains(gdk::ModifierType::ALT_MASK);
         let is_shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
         let focus_w = gtk::prelude::GtkWindowExt::focus(&st.window);
-        let typing = focus_w
-            .as_ref()
-            .is_some_and(|w| w.is::<gtk::Text>() || w.is::<gtk::TextView>());
+        let typing = focus_w.as_ref().is_some_and(|w| {
+            w.is::<gtk::Entry>()
+                || w.is::<gtk::SearchEntry>()
+                || w.is::<gtk::SpinButton>()
+                || w.is::<gtk::PasswordEntry>()
+                || w.is::<gtk::Text>()
+                || w.is::<gtk::TextView>()
+        });
         let on_button = focus_w
             .as_ref()
             .is_some_and(|w| w.is::<gtk::Button>() || w.is::<gtk::ToggleButton>());
 
+        if typing {
+            return glib::Propagation::Proceed;
+        }
+
+        if is_ctrl && is_shift && (key == gdk::Key::t || key == gdk::Key::T) {
+            st.reopen_closed_tab();
+            return glib::Propagation::Stop;
+        }
         if is_ctrl && key == gdk::Key::t {
             let loc = st
                 .active_pane()
@@ -1032,6 +1244,10 @@ fn install_shortcuts(state: &WindowState) {
         }
         if is_ctrl && key == gdk::Key::i {
             if let Some(p) = st.active_pane() { p.toggle_filter(); }
+            return glib::Propagation::Stop;
+        }
+        if is_ctrl && key == gdk::Key::comma {
+            st.open_preferences();
             return glib::Propagation::Stop;
         }
         if is_ctrl && key == gdk::Key::h {
@@ -1124,16 +1340,16 @@ fn install_shortcuts(state: &WindowState) {
             return glib::Propagation::Stop;
         }
 
-        if typing {
-            return glib::Propagation::Proceed;
-        }
-
         if key == gdk::Key::space && !is_ctrl && !is_alt && !on_button {
             if let Some(p) = st.active_pane() { p.quick_look(); }
             return glib::Propagation::Stop;
         }
         if is_ctrl && is_shift && (key == gdk::Key::C || key == gdk::Key::c) {
             if let Some(p) = st.active_pane() { p.copy_path_to_clipboard(); }
+            return glib::Propagation::Stop;
+        }
+        if is_ctrl && key == gdk::Key::a {
+            if let Some(p) = st.active_pane() { p.select_all(); }
             return glib::Propagation::Stop;
         }
         if is_ctrl && key == gdk::Key::c {

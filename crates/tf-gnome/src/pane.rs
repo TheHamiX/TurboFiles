@@ -57,8 +57,13 @@ struct Inner {
     view_mode: ViewMode,
     gen_id: u64,
     cancel: Arc<AtomicBool>,
+    loading: bool,
+    load_error: Option<String>,
     last_elapsed_ms: Option<f64>,
+    watch: Option<rf_linux::watch::DirWatch>,
 }
+
+type ItemCtxHandler = Rc<RefCell<Option<Rc<dyn Fn(u32, &gtk::Widget, f64, f64)>>>>;
 
 #[derive(Clone)]
 pub struct FilePane {
@@ -89,6 +94,8 @@ pub struct FilePane {
     suppress_sort: Rc<Cell<bool>>,
     grid_icon_size: Rc<Cell<i32>>,
     undo_stack: Rc<RefCell<Vec<UndoAction>>>,
+    active_popover: Rc<RefCell<Option<gtk::PopoverMenu>>>,
+    item_ctx_handler: ItemCtxHandler,
 }
 
 impl FilePane {
@@ -199,8 +206,9 @@ impl FilePane {
         let sort_model = gtk::SortListModel::new(Some(store.clone()), None::<gtk::Sorter>);
         let selection = gtk::MultiSelection::new(Some(sort_model.clone()));
         let grid_icon_size = Rc::new(Cell::new(initial_icon_size.clamp(48, 144)));
+        let item_ctx_handler: ItemCtxHandler = Rc::new(RefCell::new(None));
 
-        let (column_view, col_map) = build_column_view(&selection, thumbs.clone());
+        let (column_view, col_map) = build_column_view(&selection, thumbs.clone(), item_ctx_handler.clone());
         sort_model.set_sorter(column_view.sorter().as_ref());
         let list_scroll = gtk::ScrolledWindow::builder()
             .hexpand(true)
@@ -208,7 +216,7 @@ impl FilePane {
             .child(&column_view)
             .build();
 
-        let grid_view = build_grid_view(&selection, thumbs.clone(), grid_icon_size.clone());
+        let grid_view = build_grid_view(&selection, thumbs.clone(), grid_icon_size.clone(), item_ctx_handler.clone());
         let grid_scroll = gtk::ScrolledWindow::builder()
             .hexpand(true)
             .vexpand(true)
@@ -219,6 +227,7 @@ impl FilePane {
             .icon_name("folder-symbolic")
             .title("Folder is Empty")
             .build();
+        empty_status.add_css_class("status-page");
 
         let view_stack = gtk::Stack::builder()
             .hexpand(true)
@@ -286,7 +295,10 @@ impl FilePane {
             view_mode: ViewMode::List,
             gen_id: 0,
             cancel: Arc::new(AtomicBool::new(false)),
+            loading: true,
+            load_error: None,
             last_elapsed_ms: None,
+            watch: None,
         }));
 
         let pane = Self {
@@ -317,6 +329,8 @@ impl FilePane {
             suppress_sort: Rc::new(Cell::new(false)),
             grid_icon_size,
             undo_stack: Rc::new(RefCell::new(Vec::new())),
+            active_popover: Rc::new(RefCell::new(None)),
+            item_ctx_handler,
         };
 
         pane.wire_events(edit_path_btn, cancel_path_btn, col_map);
@@ -460,6 +474,8 @@ impl FilePane {
         let p = self.clone();
         add_act("quick_look", Box::new(move || p.quick_look()));
         let p = self.clone();
+        add_act("open_with", Box::new(move || p.open_with_dialog()));
+        let p = self.clone();
         add_act("new_tab", Box::new(move || {
             if let Some(item) = p.selected_entries().into_iter().next()
                 && item.is_dir
@@ -512,11 +528,13 @@ impl FilePane {
         let p = self.clone();
         add_act("restore", Box::new(move || p.restore_selected_trash()));
         let p = self.clone();
+        add_act("select_all", Box::new(move || p.select_all()));
+        let p = self.clone();
         add_act("properties", Box::new(move || p.open_properties()));
 
         self.root.insert_action_group("pane", Some(&group));
 
-        let build_menu_popover: Rc<dyn Fn(&FilePane, f64, f64, &gtk::Widget)> = Rc::new(move |pane: &FilePane, x: f64, y: f64, target_widget: &gtk::Widget| {
+        let build_menu_popover: Rc<dyn Fn(&FilePane, f64, f64, &gtk::Widget)> = Rc::new(move |pane: &FilePane, x: f64, y: f64, source_widget: &gtk::Widget| {
             let loc = pane.inner.borrow().location.clone();
             let sel = pane.selected_entries();
             let has_sel = !sel.is_empty();
@@ -526,6 +544,7 @@ impl FilePane {
             let in_dir = matches!(loc, Location::Dir(_));
             let in_archive = matches!(loc, Location::Archive { .. });
             let single_dir = single && sel[0].is_dir && !sel[0].is_virtual();
+            let single_file = single && !sel[0].is_dir && !sel[0].is_virtual();
             let single_archive = single && !sel[0].is_dir && rf_archive::is_supported(&sel[0].path);
             let can_paste = in_dir && pane.clipboard.borrow().is_some();
 
@@ -536,6 +555,7 @@ impl FilePane {
             };
             set_en("open", single && !in_trash);
             set_en("quick_look", single);
+            set_en("open_with", single_file && in_dir);
             set_en("new_tab", single_dir);
             set_en("extract", single_archive && in_dir);
             set_en("compress", has_sel && in_dir);
@@ -555,22 +575,31 @@ impl FilePane {
             set_en("trash", has_sel && !in_trash && !in_archive);
             set_en("delete", has_sel && !in_archive);
             set_en("restore", has_sel && in_trash);
-            set_en("properties", (single || in_dir) && !in_trash && !in_archive);
+            set_en("select_all", pane.selection.n_items() > 0);
+            let properties_target = (single && !sel[0].is_virtual()) || (!has_sel && in_dir);
+            set_en("properties", properties_target && !in_trash && !in_archive);
 
             let menu = gio::Menu::new();
             if in_trash {
                 let s1 = gio::Menu::new();
-                s1.append(Some("Restore from Trash"), Some("pane.restore"));
-                s1.append(Some("Delete Permanently"), Some("pane.delete"));
+                if has_sel {
+                    s1.append(Some("Restore from Trash"), Some("pane.restore"));
+                    s1.append(Some("Delete Permanently"), Some("pane.delete"));
+                } else {
+                    s1.append(Some("Select All"), Some("pane.select_all"));
+                }
                 menu.append_section(None, &s1);
             } else {
                 if single {
                     let s1 = gio::Menu::new();
                     s1.append(Some("Open"), Some("pane.open"));
-                    s1.append(Some("Quick Look (Space)"), Some("pane.quick_look"));
+                    if single_file && in_dir {
+                        s1.append(Some("Open With…"), Some("pane.open_with"));
+                    }
                     if single_dir {
                         s1.append(Some("Open in New Tab"), Some("pane.new_tab"));
                     }
+                    s1.append(Some("Quick Look (Space)"), Some("pane.quick_look"));
                     if single_archive && in_dir {
                         s1.append(Some("Extract Here"), Some("pane.extract"));
                     }
@@ -583,8 +612,15 @@ impl FilePane {
                     s2.append(Some("Copy"), Some("pane.copy"));
                     s2.append(Some("Duplicate"), Some("pane.duplicate"));
                 }
-                if in_dir {
+                if in_dir && !has_sel {
+                    s2.append(Some("New Folder…"), Some("pane.new_folder"));
+                    s2.append(Some("New Empty File…"), Some("pane.new_file"));
                     s2.append(Some("Paste"), Some("pane.paste"));
+                } else if in_dir && can_paste {
+                    s2.append(Some("Paste"), Some("pane.paste"));
+                }
+                if !has_sel {
+                    s2.append(Some("Select All"), Some("pane.select_all"));
                 }
                 if has_sel || in_dir {
                     s2.append(Some("Copy Path"), Some("pane.copy_path"));
@@ -595,8 +631,6 @@ impl FilePane {
 
                 if in_dir {
                     let s3 = gio::Menu::new();
-                    s3.append(Some("New Folder…"), Some("pane.new_folder"));
-                    s3.append(Some("New Empty File…"), Some("pane.new_file"));
                     if single {
                         s3.append(Some("Rename…"), Some("pane.rename"));
                     }
@@ -607,13 +641,19 @@ impl FilePane {
                         s3.append(Some("Compress to Archive…"), Some("pane.compress"));
                         s3.append(Some("Create Symbolic Link"), Some("pane.symlink"));
                     }
-                    menu.append_section(None, &s3);
+                    if s3.n_items() > 0 {
+                        menu.append_section(None, &s3);
+                    }
 
                     let s_tools = gio::Menu::new();
-                    s_tools.append(Some("Bookmark Folder"), Some("pane.bookmark"));
-                    s_tools.append(Some("Analyze Disk Usage…"), Some("pane.disk_usage"));
-                    s_tools.append(Some("Open in Terminal"), Some("pane.terminal"));
-                    menu.append_section(None, &s_tools);
+                    if !has_sel || single_dir {
+                        s_tools.append(Some("Bookmark Folder"), Some("pane.bookmark"));
+                        s_tools.append(Some("Analyze Disk Usage…"), Some("pane.disk_usage"));
+                        s_tools.append(Some("Open in Terminal"), Some("pane.terminal"));
+                    }
+                    if s_tools.n_items() > 0 {
+                        menu.append_section(None, &s_tools);
+                    }
                 }
 
                 if has_sel && !in_archive {
@@ -622,23 +662,65 @@ impl FilePane {
                     s4.append(Some("Delete Permanently"), Some("pane.delete"));
                     menu.append_section(None, &s4);
                 }
-                if (single || in_dir) && !in_archive {
+                if properties_target && !in_archive {
                     let s5 = gio::Menu::new();
                     s5.append(Some("Properties"), Some("pane.properties"));
                     menu.append_section(None, &s5);
                 }
             }
 
+            // Replace any previous popover cleanly before opening a new one.
+            if let Some(old) = pane.active_popover.borrow_mut().take() {
+                old.unparent();
+            }
+
+            let (px, py) = source_widget
+                .translate_coordinates(&pane.root, x, y)
+                .unwrap_or((x, y));
+
             let popover = gtk::PopoverMenu::from_model(Some(&menu));
-            popover.set_parent(target_widget);
+            popover.insert_action_group("pane", Some(&group));
+            popover.set_parent(&pane.root);
             popover.set_has_arrow(false);
-            popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-            popover.connect_closed(|p| {
-                p.unparent();
+            popover.set_halign(gtk::Align::Start);
+            popover.set_pointing_to(Some(&gdk::Rectangle::new(px as i32, py as i32, 1, 1)));
+
+            // Defer unparenting to idle so GTK finishes activating the clicked GAction first!
+            let active_slot = pane.active_popover.clone();
+            popover.connect_closed(move |p| {
+                let pop = p.clone();
+                let slot = active_slot.clone();
+                glib::idle_add_local_once(move || {
+                    if !pop.is_visible() {
+                        let mut guard = slot.borrow_mut();
+                        if guard.as_ref().is_some_and(|cur| cur == &pop) {
+                            guard.take();
+                        }
+                        if pop.parent().is_some() {
+                            pop.unparent();
+                        }
+                    }
+                });
             });
+
+            *pane.active_popover.borrow_mut() = Some(popover.clone());
             popover.popup();
         });
 
+        // Per-item right click: select the clicked item (preserving multi-selection) and open menu.
+        {
+            let pane_item = self.clone();
+            let builder_item = build_menu_popover.clone();
+            *self.item_ctx_handler.borrow_mut() = Some(Rc::new(move |pos, src_widget, x, y| {
+                (pane_item.callbacks.on_focus)();
+                if !pane_item.selection.is_selected(pos) {
+                    pane_item.selection.select_item(pos, true);
+                }
+                builder_item(&pane_item, x, y, src_widget);
+            }));
+        }
+
+        // Background right click on empty space: deselect and open folder context menu.
         for view_widget in [
             self.column_view.clone().upcast::<gtk::Widget>(),
             self.grid_view.clone().upcast::<gtk::Widget>(),
@@ -649,10 +731,15 @@ impl FilePane {
             let builder = build_menu_popover.clone();
             gesture.connect_pressed(move |_, _, x, y| {
                 (pane_ref.callbacks.on_focus)();
+                pane_ref.selection.unselect_all();
                 builder(&pane_ref, x, y, &widget_ref);
             });
             view_widget.add_controller(gesture);
         }
+    }
+
+    pub fn select_all(&self) {
+        self.selection.select_all();
     }
 
     pub fn set_active_visual(&self, active: bool) {
@@ -704,9 +791,12 @@ impl FilePane {
         let (gen_id, cancel, show_hidden) = {
             let mut st = self.inner.borrow_mut();
             st.cancel.store(true, Ordering::Relaxed);
+            st.watch = None;
             st.gen_id += 1;
             let cancel = Arc::new(AtomicBool::new(false));
             st.cancel = cancel.clone();
+            st.loading = true;
+            st.load_error = None;
             st.last_elapsed_ms = None;
             st.entries.clear();
 
@@ -726,9 +816,38 @@ impl FilePane {
         self.path_entry.set_text(&loc.address_text());
         self.status_label.set_text("Loading…");
         self.perf_badge.set_visible(false);
+        self.empty_status.set_icon_name(Some("content-loading-symbolic"));
+        self.empty_status.set_title("Loading…");
+        self.empty_status.set_description(None);
         self.apply_visible_view();
         (self.callbacks.on_location_changed)(&loc);
         (self.callbacks.on_selection_changed)(None, 0, 0);
+
+        // Keep the folder live: inotify wakes us when something changes on disk,
+        // so external copies, downloads and other programs show up without F5.
+        if let Location::Dir(dir) = &loc {
+            let (tx, rx) = mpsc::channel::<()>();
+            if let Ok(watch) = rf_linux::watch::watch_dir(dir, Duration::from_millis(300), move || {
+                let _ = tx.send(());
+            }) {
+                self.inner.borrow_mut().watch = Some(watch);
+                let pane_watch = self.clone();
+                glib::timeout_add_local(Duration::from_millis(120), move || {
+                    if pane_watch.inner.borrow().gen_id != gen_id {
+                        return glib::ControlFlow::Break;
+                    }
+                    let mut dirty = false;
+                    while rx.try_recv().is_ok() {
+                        dirty = true;
+                    }
+                    if dirty {
+                        pane_watch.refresh();
+                        return glib::ControlFlow::Break;
+                    }
+                    glib::ControlFlow::Continue
+                });
+            }
+        }
 
         let (tx, rx) = mpsc::channel();
         ops::spawn_load_location(loc, gen_id, show_hidden, cancel, tx);
@@ -771,6 +890,8 @@ impl FilePane {
                 {
                     let mut st = pane.inner.borrow_mut();
                     st.last_elapsed_ms = Some(elapsed_ms);
+                    st.loading = false;
+                    st.load_error = error.clone();
                     let key = st.sort_key;
                     let desc = st.sort_desc;
                     sort_entries(&mut st.entries, key, desc);
@@ -802,26 +923,51 @@ impl FilePane {
     }
 
     fn apply_visible_view(&self) {
-        if self.store.n_items() == 0 && self.inner.borrow().last_elapsed_ms.is_some() {
-            let st = self.inner.borrow();
-            if !st.filter_text.is_empty() {
+        if self.store.n_items() == 0 {
+            let (loading, error, filter_text, location, finished) = {
+                let st = self.inner.borrow();
+                (
+                    st.loading,
+                    st.load_error.clone(),
+                    st.filter_text.clone(),
+                    st.location.clone(),
+                    st.last_elapsed_ms.is_some(),
+                )
+            };
+            if loading {
+                self.empty_status.set_icon_name(Some("content-loading-symbolic"));
+                self.empty_status.set_title("Loading…");
+                self.empty_status.set_description(Some("Reading this location…"));
+            } else if let Some(err) = error {
+                self.empty_status.set_icon_name(Some("dialog-error-symbolic"));
+                self.empty_status.set_title("Couldn’t open this location");
+                self.empty_status.set_description(Some(&format!("{err}\nTry refreshing or choose another folder.")));
+            } else if !filter_text.is_empty() {
                 self.empty_status.set_icon_name(Some("edit-find-symbolic"));
                 self.empty_status.set_title("No Matching Items");
-            } else {
-                match &st.location {
+                self.empty_status.set_description(Some("Try a different filter."));
+            } else if finished {
+                match &location {
                     Location::Trash => {
                         self.empty_status.set_icon_name(Some("user-trash-symbolic"));
                         self.empty_status.set_title("Trash is Empty");
+                        self.empty_status.set_description(Some("Items you move to Trash will appear here."));
                     }
                     Location::Search { .. } => {
                         self.empty_status.set_icon_name(Some("system-search-symbolic"));
                         self.empty_status.set_title("No Results Found");
+                        self.empty_status.set_description(Some("Try a broader search."));
                     }
                     _ => {
                         self.empty_status.set_icon_name(Some("folder-symbolic"));
                         self.empty_status.set_title("Folder is Empty");
+                        self.empty_status.set_description(Some("Create a folder or file to get started."));
                     }
                 }
+            } else {
+                self.empty_status.set_icon_name(Some("folder-symbolic"));
+                self.empty_status.set_title("No Items");
+                self.empty_status.set_description(None);
             }
             self.view_stack.set_visible_child_name("empty");
             return;
@@ -1176,6 +1322,17 @@ impl FilePane {
         if let Some((_, first)) = gtk::BitsetIter::init_first(&bs) {
             self.activate_at(first);
         }
+    }
+
+    pub fn open_with_dialog(&self) {
+        let sel = self.selected_entries();
+        let Some(entry) = sel.into_iter().next() else {
+            return;
+        };
+        if entry.is_dir || entry.is_virtual() {
+            return;
+        }
+        dialogs::show_open_with_dialog(&self.window, entry.path, &self.toast_overlay);
     }
 
     pub fn quick_look(&self) {
@@ -1704,12 +1861,13 @@ impl FilePane {
 
     pub fn open_properties(&self) {
         let sel = self.selected_entries();
-        let path = if sel.len() == 1 && !sel[0].is_virtual() {
-            sel[0].path.clone()
-        } else if let Location::Dir(d) = self.inner.borrow().location.clone() {
-            d
-        } else {
-            return;
+        let path = match sel.as_slice() {
+            [entry] if !entry.is_virtual() => entry.path.clone(),
+            [] => match self.inner.borrow().location.clone() {
+                Location::Dir(dir) => dir,
+                _ => return,
+            },
+            _ => return,
         };
         let pane = self.clone();
         dialogs::show_properties(&self.window, &self.toast_overlay, path, Rc::new(move || pane.refresh()));
@@ -1755,9 +1913,32 @@ fn bind_entry_icon(thumbs: &ThumbCache, icon: &gtk::Image, data: &EntryData, px:
     }
 }
 
+fn attach_item_right_click(
+    widget: &impl IsA<gtk::Widget>,
+    list_item: &gtk::ListItem,
+    handler: ItemCtxHandler,
+) {
+    let gesture = gtk::GestureClick::builder().button(3).build();
+    let weak_item = list_item.downgrade();
+    let widget_ref = widget.clone().upcast::<gtk::Widget>();
+    gesture.connect_pressed(move |g, _, x, y| {
+        if let Some(li) = weak_item.upgrade() {
+            let pos = li.position();
+            if pos != gtk::INVALID_LIST_POSITION {
+                g.set_state(gtk::EventSequenceState::Claimed);
+                if let Some(cb) = handler.borrow().as_ref().cloned() {
+                    cb(pos, &widget_ref, x, y);
+                }
+            }
+        }
+    });
+    widget.add_controller(gesture);
+}
+
 fn build_column_view(
     selection: &gtk::MultiSelection,
     thumbs: ThumbCache,
+    item_ctx: ItemCtxHandler,
 ) -> (gtk::ColumnView, Vec<(gtk::ColumnViewColumn, SortKey)>) {
     let cv = gtk::ColumnView::builder()
         .model(selection)
@@ -1770,7 +1951,8 @@ fn build_column_view(
 
     // Name column
     let name_factory = gtk::SignalListItemFactory::new();
-    name_factory.connect_setup(|_, obj| {
+    let ctx_name = item_ctx.clone();
+    name_factory.connect_setup(move |_, obj| {
         let Some(item) = obj.downcast_ref::<gtk::ListItem>() else { return };
         let hbox = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
@@ -1794,6 +1976,7 @@ fn build_column_view(
         hbox.append(&icon);
         hbox.append(&link_badge);
         hbox.append(&label);
+        attach_item_right_click(&hbox, item, ctx_name.clone());
         item.set_child(Some(&hbox));
     });
     let thumbs_col = thumbs.clone();
@@ -1840,7 +2023,8 @@ fn build_column_view(
 
     // Type column
     let type_factory = gtk::SignalListItemFactory::new();
-    type_factory.connect_setup(|_, obj| {
+    let ctx_type = item_ctx.clone();
+    type_factory.connect_setup(move |_, obj| {
         let Some(item) = obj.downcast_ref::<gtk::ListItem>() else { return };
         let label = gtk::Label::builder()
             .xalign(0.0)
@@ -1849,6 +2033,7 @@ fn build_column_view(
             .margin_end(8)
             .build();
         label.add_css_class("type-pill");
+        attach_item_right_click(&label, item, ctx_type.clone());
         item.set_child(Some(&label));
     });
     type_factory.connect_bind(|_, obj| {
@@ -1877,11 +2062,13 @@ fn build_column_view(
 
     // Size column
     let size_factory = gtk::SignalListItemFactory::new();
-    size_factory.connect_setup(|_, obj| {
+    let ctx_size = item_ctx.clone();
+    size_factory.connect_setup(move |_, obj| {
         let Some(item) = obj.downcast_ref::<gtk::ListItem>() else { return };
         let label = gtk::Label::builder().xalign(1.0).margin_end(12).build();
         label.add_css_class("dim-label");
         label.add_css_class("numeric");
+        attach_item_right_click(&label, item, ctx_size.clone());
         item.set_child(Some(&label));
     });
     size_factory.connect_bind(|_, obj| {
@@ -1905,11 +2092,13 @@ fn build_column_view(
 
     // Modified column
     let date_factory = gtk::SignalListItemFactory::new();
-    date_factory.connect_setup(|_, obj| {
+    let ctx_date = item_ctx;
+    date_factory.connect_setup(move |_, obj| {
         let Some(item) = obj.downcast_ref::<gtk::ListItem>() else { return };
         let label = gtk::Label::builder().xalign(0.0).margin_end(12).build();
         label.add_css_class("dim-label");
         label.add_css_class("numeric");
+        attach_item_right_click(&label, item, ctx_date.clone());
         item.set_child(Some(&label));
     });
     date_factory.connect_bind(|_, obj| {
@@ -1945,9 +2134,10 @@ fn build_grid_view(
     selection: &gtk::MultiSelection,
     thumbs: ThumbCache,
     icon_size: Rc<Cell<i32>>,
+    item_ctx: ItemCtxHandler,
 ) -> gtk::GridView {
     let factory = gtk::SignalListItemFactory::new();
-    factory.connect_setup(|_, obj| {
+    factory.connect_setup(move |_, obj| {
         let Some(item) = obj.downcast_ref::<gtk::ListItem>() else { return };
         let vbox = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
@@ -1966,6 +2156,7 @@ fn build_grid_view(
             .build();
         vbox.append(&icon);
         vbox.append(&label);
+        attach_item_right_click(&vbox, item, item_ctx.clone());
         item.set_child(Some(&vbox));
     });
     let thumbs_grid = thumbs;

@@ -37,6 +37,7 @@ fn main() -> libadwaita::glib::ExitCode {
         .build();
 
     app.connect_startup(|_| {
+        gtk::Window::set_default_icon_name("io.github.thehamix.RusFiles");
         if let Some(display) = gdk::Display::default() {
             let provider = gtk::CssProvider::new();
             provider.load_from_data(include_str!("style.css"));

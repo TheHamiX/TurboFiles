@@ -257,6 +257,7 @@ impl InspectorPane {
     pub fn set_visible_inspected(&self, show: bool) {
         self.root.set_visible(show);
         if !show {
+            self.gen_id.set(self.gen_id.get().wrapping_add(1));
             self.cancel.borrow().store(true, Ordering::Relaxed);
             self.hash_cancel.borrow().store(true, Ordering::Relaxed);
         }
