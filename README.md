@@ -212,3 +212,16 @@ rusfiles ~
 - **TurboFiles** (`Copyright (C) 2026 TheHamiX`) and all Linux Turbo additions and modifications (`crates/rf-linux/`, Wayland/GPUI port, AppImage tooling, and TurboFiles branding) are licensed under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`) — see [`LICENSE`](LICENSE).
 - **Upstream project:** Based on [`gelenmedya/rustyfiles`](https://github.com/gelenmedya/rustyfiles) (`Copyright (c) 2026 Özer Güzel (gelenmedya)`), whose unmodified upstream code remains available under the **MIT License** — see [`LICENSE-UPSTREAM-MIT`](LICENSE-UPSTREAM-MIT).
 - **UI Framework:** Built with [GPUI](https://gpui.rs) and [gpui-kit](https://github.com/longbridge/gpui-kit).
+
+---
+
+<h3 align="center">☕ Support my work</h3>
+
+<p align="center">
+  If you find this project useful, you can support me with crypto. Thank you!
+</p>
+
+<p align="center">
+  <b>BNB Smart Chain (BEP20)</b><br/>
+  <code>0xAA1Ecc4985f8b5060116E1438014B3fe4640d3Be</code>
+</p>
