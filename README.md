@@ -31,7 +31,7 @@ Tabs, dual panes, archives as folders, Quick Look-style previews, and a kernel-a
 **TurboFiles** is a GPLv3-licensed Linux desktop file manager forked from [`gelenmedya/rustyfiles`](https://github.com/gelenmedya/rustyfiles) and re-engineered for Linux:
 
 - **Native GPUI Wayland Desktop App:** Compiled natively for Linux with Wayland `app_id` integration (`turbofiles`), zero-warning startup, native `fontconfig` UI & monospace font resolution, `~/.config/turbofiles` settings isolation, and GNOME `.desktop` integration.
-- **100% Linux-Native GUI & Desktop Hooks:** Interactive POSIX `chmod` permissions editor (`rwx` / octal + symlink targets) in Properties, real POSIX symbolic links (`Link to ...`) in context menus, `trash:///` URI support, XDG Autostart (`~/.config/autostart/turbofiles.desktop`), `xdg-mime` default file manager registration, and clean Linux-focused Settings with Windows-only panels removed.
+- **100% Linux-Native GUI & Desktop Hooks:** Interactive POSIX `chmod` permissions editor (`rwx` / octal + symlink targets) in Properties, real POSIX symbolic links (`Link to ...`) in context menus, `trash:///` URI support, XDG Autostart (`~/.config/turbofiles.desktop`), `xdg-mime` default file manager registration, and clean Linux-focused Settings with Windows-only panels removed.
 - **Linux Turbo I/O Engine (`crates/rf-linux`):** Replaces baseline POSIX calls with zero-allocation `getdents64` + `DirentArena`, parallel `statx`, `FICLONE` CoW reflinks, in-kernel `copy_file_range`, directory-fd-relative `openat` / `unlinkat` worker pools, and parallel name indexing.
 
 ---
@@ -222,6 +222,16 @@ rusfiles ~
 </p>
 
 <p align="center">
-  <b>USDT on BNB Smart Chain (BEP20)</b> / <b>Ethereum (ERC20)</b><br/>
+  <b>USDT (TRC20) — Tron</b><br/>
+  <code>TLtZ3MzfBxE9eE9C9XafMjArRSZ7jjrbCK</code>
+</p>
+
+<p align="center">
+  <b>USDT (BEP20) — BNB Smart Chain</b><br/>
+  <code>0xAA1Ecc4985f8b5060116E1438014B3fe4640d3Be</code>
+</p>
+
+<p align="center">
+  <b>USDT (ERC20) — Ethereum</b><br/>
   <code>0xAA1Ecc4985f8b5060116E1438014B3fe4640d3Be</code>
 </p>
