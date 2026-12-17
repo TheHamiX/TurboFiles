@@ -1,4 +1,5 @@
 .pane-box {
+    background-color: @view_bg_color;
     transition: box-shadow 150ms ease;
 }
 
@@ -6,6 +7,34 @@
     box-shadow: inset 0 2px 0 0 @accent_bg_color;
 }
 
+/* Nautilus 51 HeaderBar Pathbar */
+.nautilus-path-bar {
+    background-color: alpha(currentColor, 0.06);
+    border-radius: 8px;
+    padding: 2px 4px;
+    min-height: 34px;
+}
+
+.nautilus-path-bar button {
+    border-radius: 6px;
+    padding: 3px 8px;
+    min-height: 26px;
+}
+
+.nautilus-path-bar .path-current {
+    font-weight: 700;
+}
+
+.nautilus-path-bar .path-chevron {
+    opacity: 0.45;
+}
+
+.nautilus-header-entry {
+    min-height: 34px;
+    border-radius: 8px;
+}
+
+/* GNOME Files Navigation Sidebar */
 .navigation-sidebar {
     padding: 6px;
 }
@@ -40,10 +69,11 @@
     background-color: alpha(currentColor, 0.05);
 }
 
+/* Inline split-view mini breadcrumbs */
 .crumb-bar button {
-    border-radius: 8px;
-    padding: 4px 10px;
-    min-height: 28px;
+    border-radius: 6px;
+    padding: 3px 8px;
+    min-height: 26px;
 }
 
 .crumb-current {
@@ -52,9 +82,10 @@
     color: @accent_color;
 }
 
+/* Nautilus-style Grid tiles */
 .grid-tile {
-    border-radius: 12px;
-    padding: 8px;
+    border-radius: 10px;
+    padding: 8px 6px;
     transition: background-color 120ms ease;
 }
 
@@ -63,16 +94,36 @@
 }
 
 .thumb-image {
-    border-radius: 8px;
+    border-radius: 6px;
 }
 
 .type-pill {
     border-radius: 999px;
     padding: 2px 8px;
     font-size: 0.82em;
-    background-color: alpha(currentColor, 0.08);
+    background-color: alpha(currentColor, 0.07);
 }
 
+/* Floating bottom-right Nautilus status pill */
+.floating-status-bar {
+    background-color: alpha(@window_bg_color, 0.92);
+    border: 1px solid alpha(@borders, 0.8);
+    border-radius: 999px;
+    padding: 4px 12px;
+    box-shadow: 0 2px 8px alpha(black, 0.14);
+}
+
+.perf-pill {
+    border-radius: 999px;
+    padding: 1px 7px;
+    font-size: 0.8em;
+    font-weight: 600;
+    background-color: alpha(@accent_bg_color, 0.14);
+    color: @accent_color;
+    opacity: 0.85;
+}
+
+/* Live Inspector */
 .inspector-pane {
     border-left: 1px solid @borders;
     background-color: alpha(@card_bg_color, 0.45);
@@ -96,21 +147,6 @@
 .hash-box {
     font-family: monospace;
     font-size: 0.82em;
-}
-
-.status-strip {
-    background-color: alpha(@card_bg_color, 0.35);
-    border-top: 1px solid alpha(@borders, 0.45);
-}
-
-.perf-pill {
-    border-radius: 999px;
-    padding: 2px 8px;
-    font-size: 0.82em;
-    font-weight: 600;
-    background-color: alpha(@accent_bg_color, 0.14);
-    color: @accent_color;
-    opacity: 0.72;
 }
 
 .status-page {

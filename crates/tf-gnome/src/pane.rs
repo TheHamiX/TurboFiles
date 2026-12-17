@@ -43,6 +43,7 @@ pub struct PaneCallbacks {
     pub on_focus: Box<dyn Fn()>,
     pub on_selection_changed: Box<dyn Fn(Option<EntryData>, usize, u64)>,
     pub on_bookmark_dir: Box<dyn Fn(PathBuf)>,
+    pub on_toggle_star: Box<dyn Fn(Vec<PathBuf>)>,
 }
 
 struct Inner {
@@ -77,6 +78,7 @@ pub struct FilePane {
     breadcrumb_box: gtk::Box,
     path_entry: gtk::Entry,
     path_stack: gtk::Stack,
+    inline_path_sep: gtk::Separator,
     pub search_bar: gtk::SearchBar,
     search_entry: gtk::SearchEntry,
     filter_bar: gtk::SearchBar,
@@ -238,23 +240,21 @@ impl FilePane {
         view_stack.add_named(&empty_status, Some("empty"));
         view_stack.set_visible_child_name("list");
 
-        // Status Bar
-        let status_bar = gtk::Box::builder()
+        // Floating Nautilus-style bottom-right status pill over the view
+        let floating_status = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .spacing(10)
-            .margin_start(12)
+            .spacing(8)
+            .halign(gtk::Align::End)
+            .valign(gtk::Align::End)
             .margin_end(12)
-            .margin_top(5)
-            .margin_bottom(5)
+            .margin_bottom(10)
             .build();
-        status_bar.add_css_class("status-strip");
+        floating_status.add_css_class("floating-status-bar");
 
         let status_label = gtk::Label::builder()
             .xalign(0.0)
-            .hexpand(true)
             .label("Loading…")
             .build();
-        status_label.add_css_class("dim-label");
         status_label.add_css_class("caption");
 
         let perf_badge = gtk::Label::builder()
@@ -268,20 +268,30 @@ impl FilePane {
         let progress_bar = gtk::ProgressBar::builder()
             .visible(false)
             .valign(gtk::Align::Center)
-            .width_request(160)
+            .width_request(140)
             .build();
-        status_bar.append(&status_label);
-        status_bar.append(&progress_bar);
-        status_bar.append(&perf_badge);
+        floating_status.append(&status_label);
+        floating_status.append(&progress_bar);
+        floating_status.append(&perf_badge);
+
+        let view_overlay = gtk::Overlay::builder()
+            .hexpand(true)
+            .vexpand(true)
+            .child(&view_stack)
+            .build();
+        view_overlay.add_overlay(&floating_status);
+
+        // Inline pathbar is hidden in single-pane mode (HeaderBar hosts the Nautilus Pathbar);
+        // it is revealed automatically when Dual/Split View is active.
+        path_stack.set_visible(false);
+        top_sep.set_visible(false);
 
         root.append(&path_stack);
         root.append(&top_sep);
         root.append(&search_bar);
         root.append(&filter_bar);
         root.append(&banner);
-        root.append(&view_stack);
-        root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        root.append(&status_bar);
+        root.append(&view_overlay);
 
         let inner = Rc::new(RefCell::new(Inner {
             location: initial.clone(),
@@ -312,6 +322,7 @@ impl FilePane {
             breadcrumb_box,
             path_entry,
             path_stack,
+            inline_path_sep: top_sep,
             search_bar,
             search_entry,
             filter_bar,
@@ -364,27 +375,7 @@ impl FilePane {
         self.path_entry.connect_activate(move |entry| {
             let raw = entry.text().trim().to_string();
             pane_act.path_stack.set_visible_child_name("crumbs");
-            if raw.is_empty() {
-                return;
-            }
-            if raw.eq_ignore_ascii_case("trash://") || raw.eq_ignore_ascii_case("trash:///") {
-                pane_act.navigate(Location::Trash);
-                return;
-            }
-            let expanded = if raw == "~" {
-                dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
-            } else if let Some(rest) = raw.strip_prefix("~/") {
-                dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")).join(rest)
-            } else {
-                PathBuf::from(&raw)
-            };
-            if expanded.is_dir() {
-                pane_act.navigate(Location::Dir(expanded));
-            } else if expanded.is_file() && rf_archive::is_supported(&expanded) {
-                pane_act.navigate(Location::Archive { file: expanded, inner: String::new() });
-            } else {
-                pane_act.toast_overlay.add_toast(adw::Toast::new(&format!("Folder not found: {}", expanded.display())));
-            }
+            pane_act.navigate_path_text(&raw);
         });
         let entry_key = gtk::EventControllerKey::new();
         let pane_esc = self.clone();
@@ -518,6 +509,8 @@ impl FilePane {
         let p = self.clone();
         add_act("bookmark", Box::new(move || p.bookmark_current_or_selected()));
         let p = self.clone();
+        add_act("star", Box::new(move || p.star_selected()));
+        let p = self.clone();
         add_act("disk_usage", Box::new(move || p.open_disk_usage()));
         let p = self.clone();
         add_act("terminal", Box::new(move || p.open_terminal()));
@@ -570,6 +563,7 @@ impl FilePane {
             set_en("new_file", in_dir);
             set_en("symlink", has_sel && in_dir);
             set_en("bookmark", in_dir || single_dir);
+            set_en("star", has_sel && !in_trash && !in_archive);
             set_en("disk_usage", in_dir || single_dir);
             set_en("terminal", in_dir || single_dir);
             set_en("trash", has_sel && !in_trash && !in_archive);
@@ -638,6 +632,7 @@ impl FilePane {
                         s3.append(Some("Bulk Rename…"), Some("pane.bulk_rename"));
                     }
                     if has_sel {
+                        s3.append(Some("Star / Unstar"), Some("pane.star"));
                         s3.append(Some("Compress to Archive…"), Some("pane.compress"));
                         s3.append(Some("Create Symbolic Link"), Some("pane.symlink"));
                     }
@@ -740,6 +735,74 @@ impl FilePane {
 
     pub fn select_all(&self) {
         self.selection.select_all();
+    }
+
+    pub fn set_show_inline_pathbar(&self, show: bool) {
+        self.path_stack.set_visible(show);
+        self.inline_path_sep.set_visible(show);
+    }
+
+    pub fn navigate_path_text(&self, raw: &str) {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return;
+        }
+        if raw.eq_ignore_ascii_case("trash://") || raw.eq_ignore_ascii_case("trash:///") {
+            self.navigate(Location::Trash);
+            return;
+        }
+        if raw.eq_ignore_ascii_case("recent://") || raw.eq_ignore_ascii_case("recent:///") {
+            self.navigate(Location::Recent);
+            return;
+        }
+        if raw.eq_ignore_ascii_case("starred://") || raw.eq_ignore_ascii_case("starred:///") {
+            self.navigate(Location::Starred);
+            return;
+        }
+        let expanded = if raw == "~" {
+            dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+        } else if let Some(rest) = raw.strip_prefix("~/") {
+            dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")).join(rest)
+        } else {
+            PathBuf::from(raw)
+        };
+        if expanded.is_dir() {
+            self.navigate(Location::Dir(expanded));
+        } else if expanded.is_file() && rf_archive::is_supported(&expanded) {
+            self.navigate(Location::Archive { file: expanded, inner: String::new() });
+        } else {
+            self.toast_overlay
+                .add_toast(adw::Toast::new(&format!("Folder not found: {}", expanded.display())));
+        }
+    }
+
+    pub fn set_search_query(&self, query: &str) {
+        let query = query.trim().to_string();
+        let root_opt = {
+            let st = self.inner.borrow();
+            st.location.dir_path().map(Path::to_path_buf)
+        };
+        let root_dir = root_opt.unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")));
+        if query.is_empty() {
+            self.navigate_internal(Location::Dir(root_dir), false);
+        } else {
+            self.navigate_internal(Location::Search { root: root_dir, query }, false);
+        }
+    }
+
+    pub fn star_selected(&self) {
+        let paths: Vec<PathBuf> = self
+            .selected_entries()
+            .into_iter()
+            .filter(|e| !e.is_virtual())
+            .map(|e| e.path)
+            .collect();
+        if !paths.is_empty() {
+            (self.callbacks.on_toggle_star)(paths);
+            if matches!(self.location(), Location::Starred) {
+                self.refresh();
+            }
+        }
     }
 
     pub fn set_active_visual(&self, active: bool) {
@@ -948,6 +1011,16 @@ impl FilePane {
                 self.empty_status.set_description(Some("Try a different filter."));
             } else if finished {
                 match &location {
+                    Location::Recent => {
+                        self.empty_status.set_icon_name(Some("document-open-recent-symbolic"));
+                        self.empty_status.set_title("No Recent Files");
+                        self.empty_status.set_description(Some("Files you open across GNOME will appear here."));
+                    }
+                    Location::Starred => {
+                        self.empty_status.set_icon_name(Some("starred-symbolic"));
+                        self.empty_status.set_title("No Starred Files");
+                        self.empty_status.set_description(Some("Right-click any file or folder and choose Star to pin it here."));
+                    }
                     Location::Trash => {
                         self.empty_status.set_icon_name(Some("user-trash-symbolic"));
                         self.empty_status.set_title("Trash is Empty");
@@ -1015,6 +1088,16 @@ impl FilePane {
                     });
                     self.breadcrumb_box.append(&btn);
                 }
+            }
+            Location::Recent => {
+                let lbl = gtk::Label::builder().label("Recent").margin_start(6).build();
+                lbl.add_css_class("heading");
+                self.breadcrumb_box.append(&lbl);
+            }
+            Location::Starred => {
+                let lbl = gtk::Label::builder().label("Starred").margin_start(6).build();
+                lbl.add_css_class("heading");
+                self.breadcrumb_box.append(&lbl);
             }
             Location::Trash => {
                 let lbl = gtk::Label::builder().label("Trash").margin_start(6).build();
@@ -1161,7 +1244,7 @@ impl FilePane {
                 }
             }
             Location::Search { root, .. } => self.navigate(Location::Dir(root)),
-            Location::Trash => {}
+            Location::Trash | Location::Recent | Location::Starred => {}
         }
     }
 

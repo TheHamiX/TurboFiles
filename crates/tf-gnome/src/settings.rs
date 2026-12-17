@@ -19,6 +19,7 @@ pub struct RusSettings {
     pub show_hidden: bool,
     pub show_inspector: bool,
     pub bookmarks: Vec<PathBuf>,
+    pub starred: Vec<PathBuf>,
     pub window_width: i32,
     pub window_height: i32,
 }
@@ -27,11 +28,12 @@ impl Default for RusSettings {
     fn default() -> Self {
         Self {
             theme: "system".to_string(),
-            view_mode: "list".to_string(),
+            view_mode: "grid".to_string(),
             grid_icon_size: DEFAULT_ICON_SIZE,
             show_hidden: false,
             show_inspector: false,
             bookmarks: Vec::new(),
+            starred: Vec::new(),
             window_width: 1240,
             window_height: 780,
         }
@@ -111,6 +113,21 @@ impl RusSettings {
             true
         }
     }
+
+    pub fn is_starred(&self, path: &Path) -> bool {
+        self.starred.iter().any(|s| s == path)
+    }
+
+    /// Adds `path` to Starred if absent or removes it if present; returns `true` if now starred.
+    pub fn toggle_star(&mut self, path: PathBuf) -> bool {
+        if let Some(idx) = self.starred.iter().position(|s| s == &path) {
+            self.starred.remove(idx);
+            false
+        } else {
+            self.starred.push(path);
+            true
+        }
+    }
 }
 
 #[cfg(test)]
@@ -130,6 +147,7 @@ mod tests {
             show_hidden: true,
             show_inspector: true,
             bookmarks: vec![PathBuf::from("/tmp")],
+            starred: vec![PathBuf::from("/tmp/example.txt")],
             window_width: 1400,
             window_height: 900,
         };
