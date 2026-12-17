@@ -222,6 +222,6 @@ rusfiles ~
 </p>
 
 <p align="center">
-  <b>BNB Smart Chain (BEP20)</b><br/>
+  <b>USDT on BNB Smart Chain (BEP20)</b> / <b>Ethereum (ERC20)</b><br/>
   <code>0xAA1Ecc4985f8b5060116E1438014B3fe4640d3Be</code>
 </p>
