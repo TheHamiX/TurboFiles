@@ -1284,6 +1284,12 @@ pub mod drives {
     pub fn label_and_fs_of(root: &Path) -> Option<(String, String)> {
         volume_of(root).map(|v| (v.label, v.fs))
     }
+    pub fn root_of_letter(letter: char) -> Option<PathBuf> {
+        crate::devices::root_of_letter(letter)
+    }
+    pub fn is_mounted(path: &Path) -> bool {
+        crate::devices::is_mounted(path)
+    }
 }
 
 pub mod editors {
@@ -1847,8 +1853,9 @@ pub mod fileops {
     }
 
     pub fn set_dialog_owner(_hwnd: isize) {}
-    pub fn shell_copy(_sources: &[PathBuf], _dest_dir: &Path, _flags: u32) -> anyhow::Result<()> {
-        anyhow::bail!("not implemented on Linux yet")
+    pub fn shell_copy(sources: &[PathBuf], dest_dir: &Path, _flags: u32) -> anyhow::Result<()> {
+        crate::ops::transfer(Transfer::Copy, sources, dest_dir, &quiet())?;
+        Ok(())
     }
     fn quiet() -> Tracker { Tracker::new(Box::new(|_, _, _| {}), Arc::new(AtomicBool::new(false))) }
     pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path) -> anyhow::Result<bool> {
@@ -2485,6 +2492,7 @@ pub mod foldersize {
 pub mod git {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
     use anyhow::Result;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2502,6 +2510,17 @@ pub mod git {
                 Self::Conflicted => "U",
             }
         }
+        fn priority(self) -> u8 {
+            match self {
+                Self::Conflicted => 6,
+                Self::Modified => 5,
+                Self::Added => 4,
+                Self::Renamed => 3,
+                Self::Deleted => 2,
+                Self::Untracked => 1,
+                Self::Ignored => 0,
+            }
+        }
     }
 
     #[derive(Debug, Clone, Default)]
@@ -2515,7 +2534,25 @@ pub mod git {
     }
 
     impl GitStatus {
-        pub fn reindex(&mut self) {}
+        pub fn reindex(&mut self) {
+            self.dirs.clear();
+            for (path, &st) in &self.files {
+                if st == FileState::Ignored {
+                    continue;
+                }
+                let mut cur = path.parent();
+                while let Some(p) = cur {
+                    if p == self.root || !p.starts_with(&self.root) {
+                        break;
+                    }
+                    let entry = self.dirs.entry(p.to_path_buf()).or_insert(st);
+                    if st.priority() > entry.priority() {
+                        *entry = st;
+                    }
+                    cur = p.parent();
+                }
+            }
+        }
         pub fn is_clean(&self) -> bool { self.files.is_empty() }
     }
 
@@ -2540,39 +2577,377 @@ pub mod git {
         pub time_ms: i64,
     }
 
-    pub fn repo_root(_dir: &Path) -> Option<PathBuf> { None }
-    pub fn status(_repo_root: &Path) -> Result<GitStatus> { anyhow::bail!("git not wired on Linux yet") }
-    pub fn parse_porcelain_v2(root: &Path, _raw: &[u8]) -> GitStatus {
-        GitStatus { root: root.to_path_buf(), ..Default::default() }
+    fn git_bin() -> String {
+        crate::git_program::current().unwrap_or_else(|| "git".to_string())
     }
-    pub fn state_for_child(_status: &GitStatus, _dir: &Path, _name: &str) -> Option<FileState> { None }
-    pub fn states_in(_status: &GitStatus, _dir: &Path) -> Vec<FileState> { Vec::new() }
-    pub fn branches(_root: &Path) -> Result<Vec<Branch>> { Ok(Vec::new()) }
-    pub fn checkout(_root: &Path, _branch: &str, _mode: CheckoutMode) -> Result<()> { anyhow::bail!("not implemented") }
-    pub fn is_valid_branch_name(name: &str) -> bool { !name.is_empty() && !name.contains(' ') }
-    pub fn create_branch(_root: &Path, _name: &str, _from: Option<&str>, _checkout: bool) -> Result<()> { anyhow::bail!("not implemented") }
-    pub fn delete_branch(_root: &Path, _name: &str, _force: bool) -> Result<()> { anyhow::bail!("not implemented") }
-    pub fn fetch(_root: &Path, _on_progress: &mut dyn FnMut(&str)) -> Result<()> { anyhow::bail!("not implemented") }
-    pub fn pull(_root: &Path, _on_progress: &mut dyn FnMut(&str)) -> Result<()> { anyhow::bail!("not implemented") }
-    pub fn push(_root: &Path, _on_progress: &mut dyn FnMut(&str)) -> Result<()> { anyhow::bail!("not implemented") }
-    pub fn sync(_root: &Path, _on_progress: &mut dyn FnMut(&str)) -> Result<()> { anyhow::bail!("not implemented") }
-    pub fn remote_url(_root: &Path) -> Option<String> { None }
-    pub fn connect_remote(_root: &Path, _url: &str) -> Result<()> { anyhow::bail!("not implemented") }
-    pub fn has_changes(_root: &Path) -> bool { false }
-    pub fn commit_all(_root: &Path, _message: &str) -> Result<()> { anyhow::bail!("not implemented") }
-    pub fn init(_dir: &Path) -> Result<()> { anyhow::bail!("not implemented") }
-    pub fn clone(_url: &str, _dest_parent: &Path, _on_progress: &mut dyn FnMut(&str)) -> Result<PathBuf> { anyhow::bail!("not implemented") }
-    pub fn last_commit(_root: &Path, _path: Option<&Path>) -> Option<Commit> { None }
-    pub fn last_commits_of_children(_root: &Path, _dir: &Path, _names: &[String], _max_commits: usize) -> HashMap<String, Commit> {
-        HashMap::new()
+
+    fn run_git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+        let out = Command::new(git_bin())
+            .current_dir(root)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| anyhow::anyhow!("git: {e}"))?;
+        if out.status.success() {
+            Ok(out.stdout)
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let msg = if err.is_empty() {
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            } else {
+                err
+            };
+            anyhow::bail!("{msg}")
+        }
+    }
+
+    pub fn repo_root(dir: &Path) -> Option<PathBuf> {
+        let mut cur = Some(dir);
+        while let Some(p) = cur {
+            if p.join(".git").exists() {
+                return Some(p.to_path_buf());
+            }
+            cur = p.parent();
+        }
+        None
+    }
+
+    pub fn status(repo_root: &Path) -> Result<GitStatus> {
+        let raw = run_git(
+            repo_root,
+            &["status", "--porcelain=v2", "--branch", "--ignored=matching", "-z"],
+        )?;
+        Ok(parse_porcelain_v2(repo_root, &raw))
+    }
+
+    pub fn parse_porcelain_v2(root: &Path, raw: &[u8]) -> GitStatus {
+        let mut st = GitStatus {
+            root: root.to_path_buf(),
+            ..Default::default()
+        };
+        let parts: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
+        let mut i = 0;
+        while i < parts.len() {
+            let entry = parts[i];
+            i += 1;
+            if entry.is_empty() {
+                continue;
+            }
+            let line = String::from_utf8_lossy(entry);
+            if let Some(rest) = line.strip_prefix("# branch.head ") {
+                st.branch = rest.trim().to_string();
+            } else if let Some(rest) = line.strip_prefix("# branch.ab ") {
+                for tok in rest.split_whitespace() {
+                    if let Some(a) = tok.strip_prefix('+') {
+                        st.ahead = a.parse().unwrap_or(0);
+                    } else if let Some(b) = tok.strip_prefix('-') {
+                        st.behind = b.parse().unwrap_or(0);
+                    }
+                }
+            } else if let Some(rel) = line.strip_prefix("? ") {
+                st.files.insert(root.join(rel.trim_end_matches('/')), FileState::Untracked);
+            } else if let Some(rel) = line.strip_prefix("! ") {
+                st.files.insert(root.join(rel.trim_end_matches('/')), FileState::Ignored);
+            } else if line.starts_with("1 ") {
+                let mut fields = line.splitn(9, ' ');
+                let _tag = fields.next();
+                let xy = fields.next().unwrap_or("..");
+                if let Some(rel) = fields.nth(6) {
+                    let state = state_from_xy(xy);
+                    st.files.insert(root.join(rel), state);
+                }
+            } else if line.starts_with("2 ") {
+                let mut fields = line.splitn(10, ' ');
+                if let Some(rel) = fields.nth(9) {
+                    st.files.insert(root.join(rel), FileState::Renamed);
+                }
+                // Rename/copy emits the original path in the next NUL-separated record
+                i += 1;
+            } else if line.starts_with("u ") {
+                let mut fields = line.splitn(11, ' ');
+                if let Some(rel) = fields.nth(10) {
+                    st.files.insert(root.join(rel), FileState::Conflicted);
+                }
+            }
+        }
+        st.reindex();
+        st
+    }
+
+    fn state_from_xy(xy: &str) -> FileState {
+        let b = xy.as_bytes();
+        let x = b.first().copied().unwrap_or(b'.');
+        let y = b.get(1).copied().unwrap_or(b'.');
+        if x == b'U' || y == b'U' {
+            FileState::Conflicted
+        } else if x == b'R' || y == b'R' {
+            FileState::Renamed
+        } else if x == b'A' || y == b'A' {
+            FileState::Added
+        } else if x == b'D' || y == b'D' {
+            FileState::Deleted
+        } else {
+            FileState::Modified
+        }
+    }
+
+    pub fn state_for_child(status: &GitStatus, dir: &Path, name: &str) -> Option<FileState> {
+        let p = dir.join(name);
+        status.files.get(&p).or_else(|| status.dirs.get(&p)).copied()
+    }
+
+    pub fn states_in(status: &GitStatus, dir: &Path) -> Vec<FileState> {
+        let mut out = Vec::new();
+        for (p, &st) in &status.files {
+            if p.parent() == Some(dir) && !out.contains(&st) {
+                out.push(st);
+            }
+        }
+        out
+    }
+
+    pub fn branches(root: &Path) -> Result<Vec<Branch>> {
+        let raw = run_git(
+            root,
+            &[
+                "for-each-ref",
+                "--format=%(HEAD)\t%(refname)\t%(refname:short)\t%(upstream:short)\t%(upstream:track)",
+                "refs/heads",
+                "refs/remotes",
+            ],
+        )?;
+        let text = String::from_utf8_lossy(&raw);
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() < 3 {
+                continue;
+            }
+            let is_head = cols[0].trim() == "*";
+            let is_remote = cols[1].starts_with("refs/remotes/");
+            let name = cols[2].to_string();
+            if is_remote && name.ends_with("/HEAD") {
+                continue;
+            }
+            let upstream = cols.get(3).filter(|s| !s.is_empty()).map(|s| s.to_string());
+            let track = cols.get(4).copied().unwrap_or("");
+            let (mut ahead, mut behind) = (0u32, 0u32);
+            if let Some(a) = track.split("ahead ").nth(1) {
+                ahead = a.split([',', ']']).next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            }
+            if let Some(b) = track.split("behind ").nth(1) {
+                behind = b.split([',', ']']).next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            }
+            out.push(Branch {
+                name,
+                is_remote,
+                is_head,
+                upstream,
+                ahead,
+                behind,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn checkout(root: &Path, branch: &str, mode: CheckoutMode) -> Result<()> {
+        match mode {
+            CheckoutMode::Normal => {
+                run_git(root, &["checkout", branch])?;
+            }
+            CheckoutMode::Stash => {
+                let _ = run_git(root, &["stash", "push", "-u", "-m", "TurboFiles auto-stash"]);
+                run_git(root, &["checkout", branch])?;
+            }
+            CheckoutMode::Discard => {
+                run_git(root, &["checkout", "--force", branch])?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_valid_branch_name(name: &str) -> bool {
+        !name.is_empty()
+            && !name.contains(' ')
+            && !name.contains("..")
+            && !name.starts_with('-')
+            && !name.ends_with('.')
+            && !name.ends_with('/')
+    }
+
+    pub fn create_branch(root: &Path, name: &str, from: Option<&str>, checkout: bool) -> Result<()> {
+        let mut args: Vec<&str> = if checkout { vec!["checkout", "-b", name] } else { vec!["branch", name] };
+        if let Some(base) = from.filter(|s| !s.is_empty()) {
+            args.push(base);
+        }
+        run_git(root, &args)?;
+        Ok(())
+    }
+
+    pub fn delete_branch(root: &Path, name: &str, force: bool) -> Result<()> {
+        let flag = if force { "-D" } else { "-d" };
+        run_git(root, &["branch", flag, name])?;
+        Ok(())
+    }
+
+    pub fn fetch(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
+        on_progress("Fetching…");
+        run_git(root, &["fetch", "--all", "--prune"])?;
+        Ok(())
+    }
+
+    pub fn pull(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
+        on_progress("Pulling…");
+        run_git(root, &["pull"])?;
+        Ok(())
+    }
+
+    pub fn push(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
+        on_progress("Pushing…");
+        run_git(root, &["push"])?;
+        Ok(())
+    }
+
+    pub fn sync(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
+        pull(root, on_progress)?;
+        push(root, on_progress)?;
+        Ok(())
+    }
+
+    pub fn remote_url(root: &Path) -> Option<String> {
+        let raw = run_git(root, &["remote", "get-url", "origin"]).ok()?;
+        let s = String::from_utf8_lossy(&raw).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+
+    pub fn connect_remote(root: &Path, url: &str) -> Result<()> {
+        if remote_url(root).is_some() {
+            run_git(root, &["remote", "set-url", "origin", url])?;
+        } else {
+            run_git(root, &["remote", "add", "origin", url])?;
+        }
+        Ok(())
+    }
+
+    pub fn has_changes(root: &Path) -> bool {
+        run_git(root, &["status", "--porcelain"])
+            .map(|b| !b.is_empty())
+            .unwrap_or(false)
+    }
+
+    pub fn commit_all(root: &Path, message: &str) -> Result<()> {
+        run_git(root, &["add", "-A"])?;
+        run_git(root, &["commit", "-m", message])?;
+        Ok(())
+    }
+
+    pub fn init(dir: &Path) -> Result<()> {
+        run_git(dir, &["init"])?;
+        Ok(())
+    }
+
+    pub fn clone(url: &str, dest_parent: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<PathBuf> {
+        on_progress("Cloning repository…");
+        let name = url
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("repo")
+            .trim_end_matches(".git");
+        let dest = dest_parent.join(if name.is_empty() { "repo" } else { name });
+        let dest_str = dest.to_string_lossy().into_owned();
+        run_git(dest_parent, &["clone", url, &dest_str])?;
+        Ok(dest)
+    }
+
+    pub fn last_commit(root: &Path, path: Option<&Path>) -> Option<Commit> {
+        let mut args = vec!["log", "-1", "--format=%H%x1f%s%x1f%an%x1f%ct"];
+        let rel_str;
+        if let Some(p) = path {
+            let rel = p.strip_prefix(root).unwrap_or(p);
+            rel_str = rel.to_string_lossy().into_owned();
+            args.push("--");
+            args.push(&rel_str);
+        }
+        let raw = run_git(root, &args).ok()?;
+        let line = String::from_utf8_lossy(&raw);
+        let parts: Vec<&str> = line.trim().split('\x1f').collect();
+        if parts.len() < 4 {
+            return None;
+        }
+        Some(Commit {
+            sha: parts[0].to_string(),
+            message: parts[1].to_string(),
+            author: parts[2].to_string(),
+            time_ms: parts[3].parse::<i64>().unwrap_or(0) * 1000,
+        })
+    }
+
+    pub fn last_commits_of_children(root: &Path, dir: &Path, names: &[String], max_commits: usize) -> HashMap<String, Commit> {
+        let mut out = HashMap::new();
+        for name in names.iter().take(max_commits.min(64)) {
+            if let Some(c) = last_commit(root, Some(&dir.join(name))) {
+                out.insert(name.clone(), c);
+            }
+        }
+        out
     }
 }
 
 pub mod git_program {
-    pub fn set(_program: &str) {}
-    pub fn peek(_setting: &str) -> (Option<Option<String>>, bool) { (Some(None), true) }
-    pub fn refresh(_setting: &str) -> bool { false }
-    pub fn forget(_setting: &str) {}
+    use parking_lot::Mutex;
+
+    static OVERRIDE: Mutex<Option<String>> = Mutex::new(None);
+    static DETECTED: Mutex<Option<Option<String>>> = Mutex::new(None);
+
+    pub(crate) fn current() -> Option<String> {
+        if let Some(p) = OVERRIDE.lock().clone()
+            && !p.is_empty()
+        {
+            return Some(p);
+        }
+        peek("").0.flatten()
+    }
+
+    fn probe(setting: &str) -> Option<String> {
+        let candidate = setting.trim();
+        if !candidate.is_empty() {
+            if std::path::Path::new(candidate).is_file() || crate::on_path(candidate) {
+                return Some(candidate.to_string());
+            }
+            return None;
+        }
+        if crate::on_path("git") {
+            Some("git".to_string())
+        } else {
+            None
+        }
+    }
+
+    pub fn set(program: &str) {
+        let trimmed = program.trim();
+        *OVERRIDE.lock() = if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
+        *DETECTED.lock() = None;
+    }
+
+    pub fn peek(setting: &str) -> (Option<Option<String>>, bool) {
+        let mut guard = DETECTED.lock();
+        if guard.is_none() {
+            *guard = Some(probe(setting));
+        }
+        (guard.clone(), true)
+    }
+
+    pub fn refresh(setting: &str) -> bool {
+        let found = probe(setting);
+        let ok = found.is_some();
+        *DETECTED.lock() = Some(found);
+        ok
+    }
+
+    pub fn forget(_setting: &str) {
+        *DETECTED.lock() = None;
+    }
 }
 
 pub mod handover {
@@ -3036,12 +3411,13 @@ pub mod listing {
         cancel: &dyn Fn() -> bool,
         on_batch: &mut dyn FnMut(Vec<Entry>),
     ) -> Result<usize, ListError> {
-        // a drive in the list that is not mounted yet: opening it mounts it (udisks2)
-        if !dir.exists() {
+        // a drive in the list that is not mounted yet: opening it mounts it (udisks2 / gio)
+        if !dir.exists() || crate::devices::is_unmounted_volume_root(dir) {
             match crate::devices::mount_for(dir) {
                 Ok(Some(at)) if at != dir => return list_dir(&at, batch_size, cancel, on_batch),
                 Ok(Some(_)) => {}
-                Ok(None) => return Err(ListError::NotFound),
+                Ok(None) if !dir.exists() => return Err(ListError::NotFound),
+                Ok(None) => {}
                 Err(e) => {
                     log::warn!("mount {}: {e:#}", dir.display());
                     return Err(ListError::NotReady);

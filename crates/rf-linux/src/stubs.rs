@@ -1252,8 +1252,17 @@ pub mod sendto {
     pub fn folder() -> Option<PathBuf> { None }
     pub fn targets() -> Vec<Target> { Vec::new() }
     pub fn send(_owner: isize, _target: &std::path::Path, _paths: &[PathBuf]) -> anyhow::Result<()> { Ok(()) }
-    pub fn drop_on(_owner: isize, _target: &std::path::Path, _paths: &[PathBuf]) -> anyhow::Result<()> {
-        anyhow::bail!("drop_on not implemented on Linux yet")
+    pub fn drop_on(_owner: isize, target: &std::path::Path, paths: &[PathBuf]) -> anyhow::Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        if target.is_dir() {
+            crate::fileops::transfer(crate::fileops::Transfer::Copy, paths, target)?;
+            return Ok(());
+        }
+        let mut cmd = std::process::Command::new(target);
+        cmd.args(paths);
+        crate::spawn_detached(cmd, "drop_on")
     }
 }
 
@@ -1934,20 +1943,74 @@ pub mod convert_audio {
     use rf_convert::{AudioFormat, AudioOptions};
 
     pub fn convert_file(
-        _source: &Path,
-        _format: AudioFormat,
-        _options: &AudioOptions,
-        _on_dest: &dyn Fn(&Path),
-        _progress: &mut dyn FnMut(f32),
-        _cancel: &dyn Fn() -> bool,
+        source: &Path,
+        format: AudioFormat,
+        options: &AudioOptions,
+        on_dest: &dyn Fn(&Path),
+        progress: &mut dyn FnMut(f32),
+        cancel: &dyn Fn() -> bool,
     ) -> anyhow::Result<Option<PathBuf>> {
-        anyhow::bail!("audio conversion is not implemented on Linux yet")
+        if cancel() {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            crate::on_path("ffmpeg"),
+            "ffmpeg is not installed (install ffmpeg to convert audio on Linux)"
+        );
+        let parent = source.parent().unwrap_or_else(|| Path::new("."));
+        let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("audio");
+        let dest = crate::fileops::unique_name(parent, stem, format.ext());
+        on_dest(&dest);
+        progress(0.05);
+
+        let mut cmd = std::process::Command::new("ffmpeg");
+        cmd.arg("-y").arg("-v").arg("error").arg("-i").arg(source).arg("-vn");
+        if let Some(sr) = options.sample_rate {
+            cmd.args(["-ar", &sr.to_string()]);
+        }
+        if let Some(ch) = options.channels {
+            cmd.args(["-ac", &ch.to_string()]);
+        }
+        if !options.keep_tags {
+            cmd.args(["-map_metadata", "-1"]);
+        }
+        match format {
+            AudioFormat::Mp3 => {
+                cmd.args(["-c:a", "libmp3lame", "-b:a", &format!("{}k", options.bitrate_kbps)]);
+            }
+            AudioFormat::M4a => {
+                cmd.args(["-c:a", "aac", "-b:a", &format!("{}k", options.bitrate_kbps)]);
+            }
+            AudioFormat::Flac => {
+                cmd.args(["-c:a", "flac"]);
+                if options.bits == Some(24) {
+                    cmd.args(["-sample_fmt", "s32"]);
+                }
+            }
+            AudioFormat::Wav => {
+                let codec = if options.bits == Some(24) { "pcm_s24le" } else { "pcm_s16le" };
+                cmd.args(["-c:a", codec]);
+            }
+        }
+        cmd.arg(&dest).stdin(std::process::Stdio::null());
+        let out = cmd.output()?;
+        if cancel() {
+            let _ = std::fs::remove_file(&dest);
+            return Ok(None);
+        }
+        if !out.status.success() {
+            let _ = std::fs::remove_file(&dest);
+            anyhow::bail!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        progress(1.0);
+        Ok(Some(dest))
     }
 }
 
 pub mod convert_documents {
-    use std::path::PathBuf;
-    use std::sync::atomic::AtomicBool;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use rf_convert::{PictureFormat, PictureOptions};
     use crate::convert::Outcome;
 
@@ -1962,52 +2025,217 @@ pub mod convert_documents {
         pub result: anyhow::Result<Vec<PathBuf>>,
     }
 
+    fn images_to_pdf_file(inputs: &[PathBuf], dest: &Path) -> anyhow::Result<()> {
+        if crate::on_path("img2pdf") {
+            let out = Command::new("img2pdf")
+                .args(inputs)
+                .arg("-o")
+                .arg(dest)
+                .stdin(Stdio::null())
+                .output()?;
+            if out.status.success() {
+                return Ok(());
+            }
+            anyhow::bail!("img2pdf: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        let magick = if crate::on_path("magick") {
+            Some("magick")
+        } else if crate::on_path("convert") {
+            Some("convert")
+        } else {
+            None
+        };
+        if let Some(bin) = magick {
+            let out = Command::new(bin)
+                .args(inputs)
+                .arg(dest)
+                .stdin(Stdio::null())
+                .output()?;
+            if out.status.success() {
+                return Ok(());
+            }
+            anyhow::bail!("{bin}: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        anyhow::bail!("install img2pdf or ImageMagick (magick) to convert images to PDF on Linux")
+    }
+
     pub fn pictures_to_pdf(
-        _sources: &[PathBuf],
+        sources: &[PathBuf],
         _options: &PictureOptions,
-        _cancel: &AtomicBool,
-        _progress: &(dyn Fn(u32, u32, &str) + Sync),
+        cancel: &AtomicBool,
+        progress: &(dyn Fn(u32, u32, &str) + Sync),
     ) -> anyhow::Result<Option<PdfMade>> {
-        anyhow::bail!("document conversion is not implemented on Linux yet")
+        if sources.is_empty() || cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let parent = sources[0].parent().unwrap_or_else(|| Path::new("."));
+        let stem = sources[0].file_stem().and_then(|s| s.to_str()).unwrap_or("document");
+        let dest = crate::fileops::unique_name(parent, stem, "pdf");
+        progress(0, sources.len() as u32, stem);
+        images_to_pdf_file(sources, &dest)?;
+        progress(sources.len() as u32, sources.len() as u32, stem);
+        Ok(Some(PdfMade {
+            path: dest,
+            skipped: Vec::new(),
+            pages: sources.len(),
+        }))
     }
 
     pub fn pictures_to_pdfs(
         sources: &[PathBuf],
         _options: &PictureOptions,
-        _cancel: &AtomicBool,
-        _progress: &(dyn Fn(u32, u32, &str) + Sync),
+        cancel: &AtomicBool,
+        progress: &(dyn Fn(u32, u32, &str) + Sync),
     ) -> Vec<Outcome> {
-        sources.iter().map(|s| Outcome {
-            source: s.clone(),
-            result: Err(anyhow::anyhow!("document conversion is not implemented on Linux yet")),
-        }).collect()
+        let total = sources.len() as u32;
+        let mut out = Vec::with_capacity(sources.len());
+        for (i, s) in sources.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let parent = s.parent().unwrap_or_else(|| Path::new("."));
+            let stem = s.file_stem().and_then(|x| x.to_str()).unwrap_or("document");
+            progress(i as u32, total, stem);
+            let dest = crate::fileops::unique_name(parent, stem, "pdf");
+            let res = images_to_pdf_file(std::slice::from_ref(s), &dest).map(|()| dest);
+            out.push(Outcome { source: s.clone(), result: res });
+        }
+        progress(total, total, "");
+        out
     }
 
     pub fn pdf_pages(
         sources: &[PathBuf],
-        _format: PictureFormat,
+        format: PictureFormat,
         _options: &PictureOptions,
-        _dpi: u32,
-        _cancel: &AtomicBool,
-        _progress: &(dyn Fn(u32, u32, &str) + Sync),
+        dpi: u32,
+        cancel: &AtomicBool,
+        progress: &(dyn Fn(u32, u32, &str) + Sync),
     ) -> Vec<PagesOutcome> {
-        sources.iter().map(|s| PagesOutcome {
-            source: s.clone(),
-            result: Err(anyhow::anyhow!("PDF conversion is not implemented on Linux yet")),
-        }).collect()
+        let total = sources.len() as u32;
+        let mut out = Vec::with_capacity(sources.len());
+        let has_pdftoppm = crate::on_path("pdftoppm");
+        for (i, src) in sources.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("pages");
+            progress(i as u32, total, stem);
+            if !has_pdftoppm {
+                out.push(PagesOutcome {
+                    source: src.clone(),
+                    result: Err(anyhow::anyhow!("pdftoppm not found (install poppler-utils)")),
+                });
+                continue;
+            }
+            let parent = src.parent().unwrap_or_else(|| Path::new("."));
+            let out_dir = crate::fileops::unique_name(parent, stem, "");
+            if let Err(e) = std::fs::create_dir_all(&out_dir) {
+                out.push(PagesOutcome { source: src.clone(), result: Err(e.into()) });
+                continue;
+            }
+            let fmt_flag = match format {
+                PictureFormat::Jpeg => "-jpeg",
+                PictureFormat::Tiff => "-tiff",
+                _ => "-png",
+            };
+            let prefix = out_dir.join("page");
+            let cmd = Command::new("pdftoppm")
+                .args([fmt_flag, "-r", &dpi.clamp(72, 600).to_string()])
+                .arg(src)
+                .arg(&prefix)
+                .stdin(Stdio::null())
+                .output();
+            let result = match cmd {
+                Ok(o) if o.status.success() => {
+                    let mut pages: Vec<PathBuf> = std::fs::read_dir(&out_dir)
+                        .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect())
+                        .unwrap_or_default();
+                    pages.sort();
+                    Ok(pages)
+                }
+                Ok(o) => Err(anyhow::anyhow!("pdftoppm: {}", String::from_utf8_lossy(&o.stderr).trim())),
+                Err(e) => Err(e.into()),
+            };
+            out.push(PagesOutcome { source: src.clone(), result });
+        }
+        progress(total, total, "");
+        out
     }
 }
 
 pub mod convert_video {
+    use std::process::{Command, Stdio};
+    use rf_convert::VideoTarget;
+
     pub trait Reporter {
         fn progress(&mut self, done: f64) -> bool;
         fn note(&mut self, _what: &str) {}
     }
-    pub fn encoders() -> rf_convert::Encoders { rf_convert::Encoders::default() }
-    pub fn encoders_cached() -> rf_convert::Encoders { rf_convert::Encoders::default() }
+    pub fn encoders() -> rf_convert::Encoders {
+        if crate::on_path("ffmpeg") {
+            rf_convert::Encoders { hevc: true, av1: true, mp3: true }
+        } else {
+            rf_convert::Encoders::default()
+        }
+    }
+    pub fn encoders_cached() -> rf_convert::Encoders { encoders() }
     pub fn default_options() -> rf_convert::VideoOptions { rf_convert::VideoOptions::default() }
-    pub fn run(_job: &rf_convert::VideoJob, _rep: &mut dyn Reporter) -> anyhow::Result<()> {
-        anyhow::bail!("video conversion is not implemented on Linux yet")
+    pub fn run(job: &rf_convert::VideoJob, rep: &mut dyn Reporter) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            crate::on_path("ffmpeg"),
+            "ffmpeg is not installed (install ffmpeg to convert video on Linux)"
+        );
+        if !rep.progress(0.05) {
+            anyhow::bail!("cancelled");
+        }
+        let mut cmd = Command::new("ffmpeg");
+        cmd.arg("-y").arg("-v").arg("error");
+        if matches!(job.target, VideoTarget::FramePng | VideoTarget::FrameJpeg) && job.options.at_secs > 0.0 {
+            cmd.args(["-ss", &format!("{:.3}", job.options.at_secs)]);
+        }
+        cmd.arg("-i").arg(&job.source);
+        match job.target {
+            VideoTarget::Mp4H264 => {
+                cmd.args(["-c:v", "libx264", "-preset", "medium", "-c:a", "aac", "-movflags", "+faststart"]);
+            }
+            VideoTarget::Mp4Hevc => {
+                cmd.args(["-c:v", "libx265", "-preset", "medium", "-c:a", "aac", "-movflags", "+faststart"]);
+            }
+            VideoTarget::Mp4Av1 => {
+                cmd.args(["-c:v", "libsvtav1", "-c:a", "aac", "-movflags", "+faststart"]);
+            }
+            VideoTarget::M4a => {
+                cmd.args(["-vn", "-c:a", "aac", "-b:a", "192k"]);
+            }
+            VideoTarget::Mp3 => {
+                cmd.args(["-vn", "-c:a", "libmp3lame", "-b:a", "192k"]);
+            }
+            VideoTarget::Wav => {
+                cmd.args(["-vn", "-c:a", "pcm_s16le"]);
+            }
+            VideoTarget::Gif => {
+                let fps = job.options.fps.clamp(5, 30);
+                let side = job.options.gif_side.clamp(120, 1080);
+                cmd.args(["-vf", &format!("fps={fps},scale={side}:-1:flags=lanczos")]);
+            }
+            VideoTarget::FramePng | VideoTarget::FrameJpeg => {
+                cmd.args(["-frames:v", "1"]);
+            }
+        }
+        if let Some(short) = job.options.short_side
+            && short > 0
+            && matches!(job.target, VideoTarget::Mp4H264 | VideoTarget::Mp4Hevc | VideoTarget::Mp4Av1)
+        {
+            cmd.args(["-vf", &format!("scale=-2:{short}")]);
+        }
+        cmd.arg(&job.dest).stdin(Stdio::null());
+        let out = cmd.output()?;
+        if !out.status.success() {
+            anyhow::bail!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        let _ = rep.progress(1.0);
+        Ok(())
     }
 }
 

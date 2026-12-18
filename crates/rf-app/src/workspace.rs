@@ -991,10 +991,22 @@ pub fn show_settings(cx: &mut App) -> bool {
 
 /// Whether `path` lives on drive `letter` (`E:\…`, `\\?\E:\…`).
 pub fn on_drive(path: &std::path::Path, letter: char) -> bool {
-    let s = path.to_string_lossy();
-    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    let mut c = s.chars();
-    matches!((c.next(), c.next()), (Some(l), Some(':')) if l.eq_ignore_ascii_case(&letter))
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(root) = rf_win::drives::root_of_letter(letter)
+            && root != std::path::Path::new("/")
+        {
+            return path.starts_with(&root);
+        }
+        return false;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let s = path.to_string_lossy();
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        let mut c = s.chars();
+        matches!((c.next(), c.next()), (Some(l), Some(':')) if l.eq_ignore_ascii_case(&letter))
+    }
 }
 
 /// Windows asks to eject `letter` ("Safely remove", eject from our sidebar or Explorer): every
@@ -7116,15 +7128,23 @@ impl Workspace {
             let done = cx
                 .background_executor()
                 .spawn(async move {
+                    #[cfg(target_os = "linux")]
+                    let linux_root = rf_win::drives::root_of_letter(letter);
                     let r = rf_win::sta::call(std::time::Duration::from_secs(30), move || rf_win::volume::eject(letter).map_err(|e| e.to_string()));
                     // Windows takes the drive away a moment after it says yes: looked at at once, an eject that worked was reported as
                     // "in use" (issue 622's log: "could not be removed safely: Some(Ok(())) (still there: true)")
-                    let root = format!("{letter}:\\");
-                    let mut still = std::path::Path::new(&root).exists();
+                    #[cfg(target_os = "linux")]
+                    let check_still = || linux_root.as_deref().is_some_and(rf_win::drives::is_mounted);
+                    #[cfg(not(target_os = "linux"))]
+                    let check_still = || {
+                        let root = format!("{letter}:\\");
+                        std::path::Path::new(&root).exists()
+                    };
+                    let mut still = check_still();
                     let until = std::time::Instant::now() + std::time::Duration::from_secs(6);
                     while still && matches!(r, Some(Ok(()))) && std::time::Instant::now() < until {
                         std::thread::sleep(std::time::Duration::from_millis(250));
-                        still = std::path::Path::new(&root).exists();
+                        still = check_still();
                     }
                     (r, still)
                 })
@@ -7353,7 +7373,20 @@ impl Workspace {
                     .read(cx)
                     .drives
                     .iter()
-                    .find(|d| d.root == path && (matches!(d.kind, rf_win::DriveKind::Removable | rf_win::DriveKind::Optical) || d.external))
+                    .find(|d| {
+                        #[cfg(target_os = "linux")]
+                        {
+                            d.root == path
+                                && d.root != std::path::Path::new("/")
+                                && (matches!(d.kind, rf_win::DriveKind::Removable | rf_win::DriveKind::Optical | rf_win::DriveKind::Network)
+                                    || d.external
+                                    || d.total > 0)
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            d.root == path && (matches!(d.kind, rf_win::DriveKind::Removable | rf_win::DriveKind::Optical) || d.external)
+                        }
+                    })
                     .map(|d| d.letter)
             })
         };
